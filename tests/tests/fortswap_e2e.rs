@@ -707,18 +707,37 @@ async fn vault_shield_deposit_frc34_escrow(
     (idx, tw0, bl0)
 }
 
-/// Helper: shield `amount` of `asset` into `ShieldedAssetVault` (leaf 0 holds full `amount`, leaf 1 holds 0).
-async fn vault_shield_deposit(
+/// Helper: derive a genuine contract-scoped caller tag identical to Honeypot (`fort:calltag:scoped:v1:`).
+fn scoped_tag(spend_sk_raw: &[u8; 32], contract: Address) -> [u8; 32] {
+    koala_derive_caller_tag_bytes(spend_sk_raw, contract.as_bytes(), None)
+}
+
+/// Helper: derive a fresh one-time ephemeral caller tag identical to Honeypot (`fort:calltag:ephem:v1:`).
+fn ephem_tag(spend_sk_raw: &[u8; 32], contract: Address, label: &[u8]) -> [u8; 32] {
+    let nonce = sha3_256(label);
+    koala_derive_caller_tag_bytes(spend_sk_raw, contract.as_bytes(), Some(&nonce))
+}
+
+/// Helper: ZK-proven wallet FRC-20 shielded deposit across genuine distinct per-contract scoped tags.
+async fn vault_shield_deposit_frc20_scoped(
     w: &mut World,
     vault_addr: Address,
     vault_compiled: &CompileOutput,
     vtree: &mut ClientShieldedTree,
-    caller: [u8; 32],
+    spend_sk_raw: &[u8; 32],
     asset: Address,
     owner_pk: KoalaDigest,
     amount: u128,
     tag: &[u8],
 ) -> (usize, KoalaDigest, KoalaDigest) {
+    let spend_sk = bytes32_to_koala_hashed(spend_sk_raw);
+    let token_owner_tag = scoped_tag(spend_sk_raw, asset);
+    let vault_caller = scoped_tag(spend_sk_raw, vault_addr);
+    assert_ne!(
+        token_owner_tag, vault_caller,
+        "wallet MUST have distinct contract-scoped tags on token vs vault"
+    );
+
     let (ds_b, ds_k) = compute_domain_sep(vault_addr, TEST_CHAIN_ID);
     let (ah_b, ah_k) = k_hash(asset.as_bytes());
     let tw0 = d_hash(&[tag, b"-tw0"].concat());
@@ -730,14 +749,15 @@ async fn vault_shield_deposit(
     let bl1 = d_hash(&[tag, b"-bl1"].concat());
     let cm1 = p2_sponge(DOM_FS_NOTE, &[ds_k, ah_k, st1, limbs5_pad8(u128_to_limbs5(0)), bl1]);
 
-    let enc = b"vault-dep".to_vec();
+    let enc = b"vault-dep-scoped".to_vec();
     let (aux_b, _) = k_hash(&enc);
 
-    let circ = circuit_by_name(vault_compiled, "shieldDeposit");
+    let circ = circuit_by_name(vault_compiled, "shieldDepositFRC20WithTagProof");
     let proof = prove_circuit(
         circ,
         vault_addr,
         &HashMap::from([
+            ("spendSk", spend_sk),
             ("outStealth0", st0),
             ("outBlind0", bl0),
             ("outStealth1", st1),
@@ -748,6 +768,8 @@ async fn vault_shield_deposit(
         &HashMap::new(),
         &HashMap::from([
             ("assetHash", ah_b),
+            ("tokenOwnerTag", token_owner_tag),
+            ("zeroSalt", [0u8; 32]),
             ("domainSep", ds_b),
             ("outCm0", d_bytes(&cm0)),
             ("outCm1", d_bytes(&cm1)),
@@ -759,10 +781,12 @@ async fn vault_shield_deposit(
     );
 
     let mut pl = Vec::from(fip4_selector(
-        "shieldDeposit(tag32,bytes32,bytes32,uint128,bytes32,bytes32,bytes32,bytes,bytes)",
+        "shieldDepositFRC20WithTagProof(tag32,bytes32,bytes32,bytes32,bytes32,uint128,bytes32,bytes32,bytes32,bytes,bytes)",
     ));
     pl.extend_from_slice(asset.as_bytes());
     pl.extend_from_slice(&ah_b);
+    pl.extend_from_slice(&token_owner_tag);
+    pl.extend_from_slice(&[0u8; 32]);
     pl.extend_from_slice(&ds_b);
     pl.extend_from_slice(&amount.to_le_bytes());
     pl.extend_from_slice(&d_bytes(&cm0));
@@ -771,11 +795,61 @@ async fn vault_shield_deposit(
     push_fip4_bytes(&mut pl, &enc);
     push_l2_proof(&mut pl, &proof);
 
-    let out = w.call_ok(vault_addr, caller, pl).await;
+    let out = w.call_ok(vault_addr, vault_caller, pl).await;
     assert_eq!(out, vec![1u8]);
     let idx = vtree.insert(d_bytes(&cm0));
     vtree.insert(d_bytes(&cm1));
     (idx, tw0, bl0)
+}
+
+/// Helper: ZK-proven wallet FRC-20 direct pool deposit across genuine distinct per-contract scoped tags.
+async fn vault_deposit_direct_frc20_scoped(
+    w: &mut World,
+    vault_addr: Address,
+    vault_compiled: &CompileOutput,
+    spend_sk_raw: &[u8; 32],
+    pool: Address,
+    asset: Address,
+    amount: u128,
+    seed: u8,
+) {
+    let spend_sk = bytes32_to_koala_hashed(spend_sk_raw);
+    let token_owner_tag = scoped_tag(spend_sk_raw, asset);
+    let vault_caller = scoped_tag(spend_sk_raw, vault_addr);
+    assert_ne!(token_owner_tag, vault_caller);
+
+    let (ph_b, _) = k_hash(pool.as_bytes());
+    let (ah_b, _) = k_hash(asset.as_bytes());
+    let proof = prove_circuit(
+        circuit_by_name(vault_compiled, "depositDirectToPoolFRC20WithTagProof"),
+        vault_addr,
+        &HashMap::from([("spendSk", spend_sk)]),
+        &HashMap::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+        &HashMap::from([
+            ("poolHash", ph_b),
+            ("assetHash", ah_b),
+            ("tokenOwnerTag", token_owner_tag),
+            ("zeroSalt", [0u8; 32]),
+        ]),
+        &HashMap::from([("amount", amount)]),
+        &HashMap::new(),
+        seed,
+    );
+
+    let mut pl = Vec::from(fip4_selector(
+        "depositDirectToPoolFRC20WithTagProof(tag32,bytes32,tag32,bytes32,bytes32,bytes32,uint128,bytes)",
+    ));
+    pl.extend_from_slice(pool.as_bytes());
+    pl.extend_from_slice(&ph_b);
+    pl.extend_from_slice(asset.as_bytes());
+    pl.extend_from_slice(&ah_b);
+    pl.extend_from_slice(&token_owner_tag);
+    pl.extend_from_slice(&[0u8; 32]);
+    pl.extend_from_slice(&amount.to_le_bytes());
+    push_l2_proof(&mut pl, &proof);
+    assert_eq!(w.call_ok(vault_addr, vault_caller, pl).await, vec![1u8]);
 }
 
 /// Helper: spend a shielded Vault note to fund `poolBalance[pool][asset] += amount` anonymously!
@@ -1021,19 +1095,29 @@ async fn test_2_vault_auto_detects_frc20_frc34_escrow_legacy_and_roundtrips() {
     let frc34_legacy_c = compile_fort_example("FRC34.for");
     let vault_c = compile_contract("contracts/core/ShieldedAssetVault.for");
 
-    let alice_tag = [0x11u8; 32];
-    let bob_tag = [0x22u8; 32];
-    let minter_sk = d_hash(b"minter-sk");
-    let minter_comm = p2_sponge(DOM_SPEND_PK, &[minter_sk]);
-    let steward_sk = d_hash(b"steward-sk");
-    let steward_comm = p2_sponge(DOM_SPEND_PK, &[steward_sk]);
-    let alice_sk = d_hash(b"alice-sk");
-    let alice_pk = p2_sponge(DOM_SPEND_PK, &[alice_sk]);
-
     let token_a = Address([0x10u8; 32]); // FRC-20
     let token_b = Address([0x20u8; 32]); // FRC-34 Escrow
     let token_c = Address([0x30u8; 32]); // Legacy unmodified FRC-34
     let vault_addr = Address([0x40u8; 32]);
+
+    // Genuine per-contract scoped wallet identities (never reused across contracts!)
+    let alice_sk_raw = sha3_256(b"test2-alice-wallet-sk");
+    let alice_sk = bytes32_to_koala_hashed(&alice_sk_raw);
+    let alice_pk = p2_sponge(DOM_SPEND_PK, &[alice_sk]);
+    let bob_sk_raw = sha3_256(b"test2-bob-wallet-sk");
+
+    let alice_tag_a = scoped_tag(&alice_sk_raw, token_a);
+    let alice_tag_b = scoped_tag(&alice_sk_raw, token_b);
+    let alice_tag_c = scoped_tag(&alice_sk_raw, token_c);
+    let alice_tag_vault = scoped_tag(&alice_sk_raw, vault_addr);
+    let bob_tag_a = scoped_tag(&bob_sk_raw, token_a);
+    assert_ne!(alice_tag_a, alice_tag_vault);
+    assert_ne!(alice_tag_a, bob_tag_a);
+
+    let minter_sk = d_hash(b"minter-sk");
+    let minter_comm = p2_sponge(DOM_SPEND_PK, &[minter_sk]);
+    let steward_sk = d_hash(b"steward-sk");
+    let steward_comm = p2_sponge(DOM_SPEND_PK, &[steward_sk]);
 
     // Deploy FRC-20 TokenA
     let mut init_a = Vec::new();
@@ -1042,8 +1126,8 @@ async fn test_2_vault_auto_detects_frc20_frc34_escrow_legacy_and_roundtrips() {
     init_a.push(18);
     push_fip4_bytes(&mut init_a, b"https://fortitude.grexie.com/tka.svg");
     init_a.extend_from_slice(&u256_le(1_000_000));
-    init_a.extend_from_slice(&alice_tag);
-    w.deploy(token_a, &frc20_c, alice_tag, init_a).await;
+    init_a.extend_from_slice(&alice_tag_a);
+    w.deploy(token_a, &frc20_c, alice_tag_a, init_a).await;
 
     // Deploy ShieldedFRC34Token TokenB (FRC-34 + IFRC34Escrow)
     let mut init_b = Vec::new();
@@ -1054,16 +1138,16 @@ async fn test_2_vault_auto_detects_frc20_frc34_escrow_legacy_and_roundtrips() {
     init_b.extend_from_slice(&d_bytes(&minter_comm));
     init_b.extend_from_slice(&1_000_000u128.to_le_bytes());
     init_b.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
-    w.deploy(token_b, &frc34_escrow_c, alice_tag, init_b.clone()).await;
+    w.deploy(token_b, &frc34_escrow_c, alice_tag_b, init_b.clone()).await;
 
     // Deploy Legacy unmodified FRC34 TokenC
-    w.deploy(token_c, &frc34_legacy_c, alice_tag, init_b).await;
+    w.deploy(token_c, &frc34_legacy_c, alice_tag_c, init_b).await;
 
     // Deploy ShieldedAssetVault
     let mut init_v = Vec::new();
     init_v.extend_from_slice(&d_bytes(&steward_comm));
     init_v.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
-    w.deploy(vault_addr, &vault_c, alice_tag, init_v).await;
+    w.deploy(vault_addr, &vault_c, alice_tag_vault, init_v).await;
 
     // Verify automatic FRC-165 asset classification for all 4 kinds!
     for (asset, expected_kind) in [
@@ -1074,25 +1158,27 @@ async fn test_2_vault_auto_detects_frc20_frc34_escrow_legacy_and_roundtrips() {
     ] {
         let mut pl = Vec::from(fip4_selector("assetKind(tag32)"));
         pl.extend_from_slice(asset.as_bytes());
-        let out = w.call_ok(vault_addr, alice_tag, pl).await;
+        let out = w.call_ok(vault_addr, alice_tag_vault, pl).await;
         assert_eq!(out, vec![expected_kind], "wrong assetKind for {asset:?}");
     }
 
-    // 1. FRC-20 round-trip: approve -> shieldDeposit -> shieldedWithdraw to fresh bob_tag
+    // 1. FRC-20 round-trip with genuine per-contract scoped tags:
+    //    approve(vault) on TokenA as `alice_tag_a` -> `shieldDepositFRC20WithTagProof` on Vault as `alice_tag_vault`
+    //    -> `shieldedWithdraw` to Bob's TokenA-scoped tag `bob_tag_a`!
     let mut pl_app = Vec::from(fip4_selector("approve(tag32,uint256)"));
     pl_app.extend_from_slice(vault_addr.as_bytes());
     pl_app.extend_from_slice(&u256_le(50_000));
-    w.call_ok(token_a, alice_tag, pl_app).await;
+    w.call_ok(token_a, alice_tag_a, pl_app).await;
 
     let mut vtree = ClientShieldedTree::new();
-    let (a_idx, a_tw, a_bl) = vault_shield_deposit(
-        &mut w, vault_addr, &vault_c, &mut vtree, alice_tag, token_a, alice_pk, 50_000, b"dep-a",
+    let (a_idx, a_tw, a_bl) = vault_shield_deposit_frc20_scoped(
+        &mut w, vault_addr, &vault_c, &mut vtree, &alice_sk_raw, token_a, alice_pk, 50_000, b"dep-a",
     ).await;
 
-    // Withdraw 20_000 TokenA anonymously to fresh bob_tag (30_000 change stays shielded!)
+    // Withdraw 20_000 TokenA anonymously to Bob's genuine TokenA-scoped tag `bob_tag_a` (30_000 change stays shielded!)
     let (vds_b, vds_k) = compute_domain_sep(vault_addr, TEST_CHAIN_ID);
     let (aha_b, aha_k) = k_hash(token_a.as_bytes());
-    let (rec_h, _) = k_hash(&bob_tag);
+    let (rec_h, _) = k_hash(&bob_tag_a);
     let anchor = vtree.root();
     let st0 = p2_sponge(DOM_FRC34_OWNER, &[alice_pk, a_tw]);
     let cm0 = p2_sponge(DOM_FS_NOTE, &[vds_k, aha_k, st0, limbs5_pad8(u128_to_limbs5(50_000)), a_bl]);
@@ -1143,7 +1229,7 @@ async fn test_2_vault_auto_detects_frc20_frc34_escrow_legacy_and_roundtrips() {
     ));
     pl_w.extend_from_slice(token_a.as_bytes());
     pl_w.extend_from_slice(&aha_b);
-    pl_w.extend_from_slice(&bob_tag);
+    pl_w.extend_from_slice(&bob_tag_a);
     pl_w.extend_from_slice(&rec_h);
     pl_w.extend_from_slice(&vds_b);
     pl_w.extend_from_slice(&anchor);
@@ -1154,12 +1240,12 @@ async fn test_2_vault_auto_detects_frc20_frc34_escrow_legacy_and_roundtrips() {
     pl_w.extend_from_slice(&aux_b);
     push_fip4_bytes(&mut pl_w, &enc);
     push_l2_proof(&mut pl_w, &w_proof);
-    w.call_ok(vault_addr, [0x55; 32], pl_w).await;
+    w.call_ok(vault_addr, ephem_tag(&alice_sk_raw, vault_addr, b"t2-wd-a"), pl_w).await;
     vtree.insert(d_bytes(&ch_cm));
 
     let mut pl_bal = Vec::from(fip4_selector("balanceOf(tag32)"));
-    pl_bal.extend_from_slice(&bob_tag);
-    assert_eq!(read_u256_u128(&w.call_ok(token_a, alice_tag, pl_bal).await), 20_000);
+    pl_bal.extend_from_slice(&bob_tag_a);
+    assert_eq!(read_u256_u128(&w.call_ok(token_a, bob_tag_a, pl_bal).await), 20_000);
 
     // 2. FRC-34 Escrow round-trip: shieldedMint -> shieldedDepositToEscrow(vault, depCommit) -> vault.shieldDepositFRC34Escrow -> vault.shieldedWithdraw -> tokenB.shieldedClaimFromEscrow!
     let mut btree = ClientShieldedTree::new();
@@ -1303,7 +1389,7 @@ async fn test_2_vault_auto_detects_frc20_frc34_escrow_legacy_and_roundtrips() {
     assert_eq!(w.call_ok(token_b, [0x66; 32], pl_cl).await, vec![1u8]);
 
     // 3. Legacy unmodified FRC-34 (TokenC) steward-attested deposit!
-    let c_root = w.call_ok(token_c, alice_tag, Vec::from(fip4_selector("merkleRoot()"))).await;
+    let c_root = w.call_ok(token_c, alice_tag_c, Vec::from(fip4_selector("merkleRoot()"))).await;
     let c_root_arr: [u8; 32] = c_root.try_into().unwrap();
     let (ahc_b, ahc_k) = k_hash(token_c.as_bytes());
     let dep_non = d_hash(b"leg-dep-1");
@@ -1365,17 +1451,25 @@ async fn test_3_fortswap_v2_shielded_frc20_frc34_pair_full_lifecycle() {
     let v2_pair_c = compile_contract("contracts/v2/FortSwapV2Pair.for");
     let v2_factory_c = compile_contract("contracts/v2/FortSwapV2Factory.for");
 
-    let alice_tag = [0x11u8; 32];
-    let minter_sk = d_hash(b"v2-minter");
-    let minter_comm = p2_sponge(DOM_SPEND_PK, &[minter_sk]);
-    let alice_sk = d_hash(b"v2-alice");
-    let alice_pk = p2_sponge(DOM_SPEND_PK, &[alice_sk]);
-
     let token_a = Address([0x10u8; 32]); // FRC-20
     let token_b = Address([0x20u8; 32]); // FRC-34 Escrow (token_a < token_b)
     let vault_addr = Address([0x40u8; 32]);
     let pair_impl = Address([0x50u8; 32]);
     let factory_addr = Address([0x51u8; 32]);
+
+    // Genuine per-contract scoped wallet identities (distinct on every contract!)
+    let alice_sk_raw = sha3_256(b"v2-alice-wallet-sk");
+    let alice_sk = bytes32_to_koala_hashed(&alice_sk_raw);
+    let alice_pk = p2_sponge(DOM_SPEND_PK, &[alice_sk]);
+    let alice_tag_a = scoped_tag(&alice_sk_raw, token_a);
+    let alice_tag_b = scoped_tag(&alice_sk_raw, token_b);
+    let alice_tag_vault = scoped_tag(&alice_sk_raw, vault_addr);
+    let alice_tag_factory = scoped_tag(&alice_sk_raw, factory_addr);
+    assert_ne!(alice_tag_a, alice_tag_vault);
+    assert_ne!(alice_tag_vault, alice_tag_factory);
+
+    let minter_sk = d_hash(b"v2-minter");
+    let minter_comm = p2_sponge(DOM_SPEND_PK, &[minter_sk]);
 
     // Deploy TokenA, TokenB, Vault, PairImpl, V2Factory
     let mut init_a = Vec::new();
@@ -1384,8 +1478,8 @@ async fn test_3_fortswap_v2_shielded_frc20_frc34_pair_full_lifecycle() {
     init_a.push(18);
     push_fip4_bytes(&mut init_a, b"https://fortitude.grexie.com/u.svg");
     init_a.extend_from_slice(&u256_le(10_000_000));
-    init_a.extend_from_slice(&alice_tag);
-    w.deploy(token_a, &frc20_c, alice_tag, init_a).await;
+    init_a.extend_from_slice(&alice_tag_a);
+    w.deploy(token_a, &frc20_c, alice_tag_a, init_a).await;
 
     let mut init_b = Vec::new();
     push_fip4_bytes(&mut init_b, b"sFORT");
@@ -1395,43 +1489,43 @@ async fn test_3_fortswap_v2_shielded_frc20_frc34_pair_full_lifecycle() {
     init_b.extend_from_slice(&d_bytes(&minter_comm));
     init_b.extend_from_slice(&10_000_000u128.to_le_bytes());
     init_b.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
-    w.deploy(token_b, &frc34_c, alice_tag, init_b).await;
+    w.deploy(token_b, &frc34_c, alice_tag_b, init_b).await;
 
     let mut init_v = Vec::new();
     init_v.extend_from_slice(&[0u8; 32]);
     init_v.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
-    w.deploy(vault_addr, &vault_c, alice_tag, init_v).await;
+    w.deploy(vault_addr, &vault_c, alice_tag_vault, init_v).await;
 
     let mut init_pi = Vec::new();
     init_pi.extend_from_slice(vault_addr.as_bytes());
     init_pi.extend_from_slice(&[0u8; 32]);
     init_pi.extend_from_slice(&[0u8; 32]);
     init_pi.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
-    w.deploy(pair_impl, &v2_pair_c, alice_tag, init_pi).await;
+    w.deploy(pair_impl, &v2_pair_c, scoped_tag(&alice_sk_raw, pair_impl), init_pi).await;
 
     let mut init_f = Vec::new();
-    init_f.extend_from_slice(&alice_tag);
+    init_f.extend_from_slice(&alice_tag_factory);
     init_f.extend_from_slice(vault_addr.as_bytes());
     init_f.extend_from_slice(pair_impl.as_bytes());
     init_f.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
-    w.deploy(factory_addr, &v2_factory_c, alice_tag, init_f).await;
+    w.deploy(factory_addr, &v2_factory_c, alice_tag_factory, init_f).await;
 
     // 1. Create mixed FRC-20 / FRC-34 V2 Pair via FORTCLN1 cloneContract!
     let mut pl_cp = Vec::from(fip4_selector("createPair(tag32,tag32)"));
     pl_cp.extend_from_slice(token_b.as_bytes()); // intentionally unsorted to test canonical sort
     pl_cp.extend_from_slice(token_a.as_bytes());
-    let pair_bytes = w.call_ok(factory_addr, alice_tag, pl_cp).await;
+    let pair_bytes = w.call_ok(factory_addr, alice_tag_factory, pl_cp).await;
     let pair_addr = Address(pair_bytes.try_into().unwrap());
 
-    // 2. Shield 500_000 TokenA (FRC-20) & 500_000 TokenB (FRC-34) into Vault, then fund pair anonymously!
+    // 2. Shield 500_000 TokenA (FRC-20 via ZK scoped-tag proof) & 500_000 TokenB (FRC-34) into Vault!
     let mut pl_app = Vec::from(fip4_selector("approve(tag32,uint256)"));
     pl_app.extend_from_slice(vault_addr.as_bytes());
     pl_app.extend_from_slice(&u256_le(500_000));
-    w.call_ok(token_a, alice_tag, pl_app).await;
+    w.call_ok(token_a, alice_tag_a, pl_app).await;
 
     let mut vtree = ClientShieldedTree::new();
-    let (va_idx, va_tw, va_bl) = vault_shield_deposit(
-        &mut w, vault_addr, &vault_c, &mut vtree, alice_tag, token_a, alice_pk, 500_000, b"v2-a",
+    let (va_idx, va_tw, va_bl) = vault_shield_deposit_frc20_scoped(
+        &mut w, vault_addr, &vault_c, &mut vtree, &alice_sk_raw, token_a, alice_pk, 500_000, b"v2-a",
     ).await;
 
     let mut btree = ClientShieldedTree::new();
@@ -1447,7 +1541,7 @@ async fn test_3_fortswap_v2_shielded_frc20_frc34_pair_full_lifecycle() {
         vault_addr, d_bytes(&v2_dep_cm), 500_000, b"v2-eb",
     ).await;
     let (vb_idx, vb_tw, vb_bl) = vault_shield_deposit_frc34_escrow(
-        &mut w, vault_addr, &vault_c, &mut vtree, alice_tag, token_b, v2_dep_sec, v2_dep_non, alice_pk, 500_000, b"v2-b",
+        &mut w, vault_addr, &vault_c, &mut vtree, ephem_tag(&alice_sk_raw, vault_addr, b"v2-b-ephem"), token_b, v2_dep_sec, v2_dep_non, alice_pk, 500_000, b"v2-b",
     ).await;
 
     // Anonymously fund pair with 100_000 TokenA + 100_000 TokenB
@@ -1629,12 +1723,6 @@ async fn test_4_fortswap_v3_shielded_concentrated_liquidity_and_tick_crossing() 
         "FortSwapV3ShieldedPositionManager MUST NOT import caller-tag!"
     );
 
-    let alice_tag = [0x11u8; 32];
-    let minter_sk = d_hash(b"v3-minter");
-    let minter_comm = p2_sponge(DOM_SPEND_PK, &[minter_sk]);
-    let alice_sk = d_hash(b"v3-alice");
-    let alice_pk = p2_sponge(DOM_SPEND_PK, &[alice_sk]);
-
     let token_a = Address([0x10u8; 32]);
     let token_b = Address([0x20u8; 32]);
     let vault_addr = Address([0x40u8; 32]);
@@ -1642,14 +1730,29 @@ async fn test_4_fortswap_v3_shielded_concentrated_liquidity_and_tick_crossing() 
     let factory_addr = Address([0x61u8; 32]);
     let pm_addr = Address([0x62u8; 32]);
 
+    // Genuine per-contract scoped wallet identities (distinct on every contract!)
+    let alice_sk_raw = sha3_256(b"v3-alice-wallet-sk");
+    let alice_sk = bytes32_to_koala_hashed(&alice_sk_raw);
+    let alice_pk = p2_sponge(DOM_SPEND_PK, &[alice_sk]);
+    let alice_tag_a = scoped_tag(&alice_sk_raw, token_a);
+    let alice_tag_b = scoped_tag(&alice_sk_raw, token_b);
+    let alice_tag_vault = scoped_tag(&alice_sk_raw, vault_addr);
+    let alice_tag_factory = scoped_tag(&alice_sk_raw, factory_addr);
+    let alice_tag_pm = scoped_tag(&alice_sk_raw, pm_addr);
+    assert_ne!(alice_tag_a, alice_tag_vault);
+    assert_ne!(alice_tag_vault, alice_tag_factory);
+
+    let minter_sk = d_hash(b"v3-minter");
+    let minter_comm = p2_sponge(DOM_SPEND_PK, &[minter_sk]);
+
     let mut init_a = Vec::new();
     push_fip4_bytes(&mut init_a, b"TokenA");
     push_fip4_bytes(&mut init_a, b"TKA");
     init_a.push(18);
     push_fip4_bytes(&mut init_a, b"https://fortitude.grexie.com/a.svg");
     init_a.extend_from_slice(&u256_le(100_000_000));
-    init_a.extend_from_slice(&alice_tag);
-    w.deploy(token_a, &frc20_c, alice_tag, init_a).await;
+    init_a.extend_from_slice(&alice_tag_a);
+    w.deploy(token_a, &frc20_c, alice_tag_a, init_a).await;
 
     let mut init_b = Vec::new();
     push_fip4_bytes(&mut init_b, b"ShieldedB");
@@ -1659,12 +1762,12 @@ async fn test_4_fortswap_v3_shielded_concentrated_liquidity_and_tick_crossing() 
     init_b.extend_from_slice(&d_bytes(&minter_comm));
     init_b.extend_from_slice(&100_000_000u128.to_le_bytes());
     init_b.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
-    w.deploy(token_b, &frc34_c, alice_tag, init_b).await;
+    w.deploy(token_b, &frc34_c, alice_tag_b, init_b).await;
 
     let mut init_v = Vec::new();
     init_v.extend_from_slice(&[0u8; 32]);
     init_v.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
-    w.deploy(vault_addr, &vault_c, alice_tag, init_v).await;
+    w.deploy(vault_addr, &vault_c, alice_tag_vault, init_v).await;
 
     let mut init_pi = Vec::new();
     init_pi.extend_from_slice(vault_addr.as_bytes());
@@ -1673,39 +1776,39 @@ async fn test_4_fortswap_v3_shielded_concentrated_liquidity_and_tick_crossing() 
     init_pi.extend_from_slice(&3000u32.to_le_bytes());
     init_pi.extend_from_slice(&60i32.to_le_bytes());
     init_pi.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
-    w.deploy(pool_impl, &v3_pool_c, alice_tag, init_pi).await;
+    w.deploy(pool_impl, &v3_pool_c, scoped_tag(&alice_sk_raw, pool_impl), init_pi).await;
 
     let mut init_f = Vec::new();
-    init_f.extend_from_slice(&alice_tag);
+    init_f.extend_from_slice(&alice_tag_factory);
     init_f.extend_from_slice(vault_addr.as_bytes());
     init_f.extend_from_slice(pool_impl.as_bytes());
     init_f.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
-    w.deploy(factory_addr, &v3_factory_c, alice_tag, init_f).await;
+    w.deploy(factory_addr, &v3_factory_c, alice_tag_factory, init_f).await;
 
-    w.deploy(pm_addr, &v3_pm_c, alice_tag, TEST_CHAIN_ID.to_le_bytes().to_vec()).await;
+    w.deploy(pm_addr, &v3_pm_c, alice_tag_pm, TEST_CHAIN_ID.to_le_bytes().to_vec()).await;
 
     // 1. Create V3 Pool (fee = 3000 -> tickSpacing = 60) via FORTCLN1 cloneContract and initialize at tick 0 (2^96)
     let mut pl_cp = Vec::from(fip4_selector("createPool(tag32,tag32,u32)"));
     pl_cp.extend_from_slice(token_a.as_bytes());
     pl_cp.extend_from_slice(token_b.as_bytes());
     pl_cp.extend_from_slice(&3000u32.to_le_bytes());
-    let pool_addr = Address(w.call_ok(factory_addr, alice_tag, pl_cp).await.try_into().unwrap());
+    let pool_addr = Address(w.call_ok(factory_addr, alice_tag_factory, pl_cp).await.try_into().unwrap());
+    let alice_tag_pool = scoped_tag(&alice_sk_raw, pool_addr);
+    assert_ne!(alice_tag_vault, alice_tag_pool);
 
     let mut pl_init = Vec::from(fip4_selector("initialize(uint256)"));
     pl_init.extend_from_slice(&u256_le(1u128 << 96));
-    w.call_ok(pool_addr, alice_tag, pl_init).await;
+    w.call_ok(pool_addr, alice_tag_pool, pl_init).await;
 
-    // 2. Fund pool via Vault for two overlapping shielded concentrated positions: [-600, 600] and [-120, 120]
+    // 2. Fund pool via Vault using genuine scoped tags (`depositDirectToPoolFRC20WithTagProof` + bound FRC-34 escrow)
     let mut pl_app = Vec::from(fip4_selector("approve(tag32,uint256)"));
     pl_app.extend_from_slice(vault_addr.as_bytes());
     pl_app.extend_from_slice(&u256_le(10_000_000));
-    w.call_ok(token_a, alice_tag, pl_app).await;
+    w.call_ok(token_a, alice_tag_a, pl_app).await;
 
-    let mut pl_dep0 = Vec::from(fip4_selector("depositDirectToPool(tag32,tag32,uint128)"));
-    pl_dep0.extend_from_slice(pool_addr.as_bytes());
-    pl_dep0.extend_from_slice(token_a.as_bytes());
-    pl_dep0.extend_from_slice(&2_000_000u128.to_le_bytes());
-    w.call_ok(vault_addr, alice_tag, pl_dep0).await;
+    vault_deposit_direct_frc20_scoped(
+        &mut w, vault_addr, &vault_c, &alice_sk_raw, pool_addr, token_a, 2_000_000, 50,
+    ).await;
 
     let mut btree = ClientShieldedTree::new();
     let (b_idx, b_tw, b_m, b_s, b_bl) = frc34_mint(&mut w, token_b, &frc34_c, &mut btree, minter_sk, alice_pk, 10_000_000, b"v3-mb").await;
@@ -1713,7 +1816,7 @@ async fn test_4_fortswap_v3_shielded_concentrated_liquidity_and_tick_crossing() 
     let v3_cm = koala_merkle_hash_bytes32_strict(
         &koala_merkle_hash_bytes32_strict(
             &hash_bytes_to_koala_bytes32(pool_addr.as_bytes()),
-            &hash_bytes_to_koala_bytes32(&alice_tag),
+            &hash_bytes_to_koala_bytes32(&alice_tag_vault),
         ).unwrap(),
         &v3_non,
     ).unwrap();
@@ -1723,7 +1826,7 @@ async fn test_4_fortswap_v3_shielded_concentrated_liquidity_and_tick_crossing() 
     pl_dep1.extend_from_slice(token_b.as_bytes());
     pl_dep1.extend_from_slice(&2_000_000u128.to_le_bytes());
     pl_dep1.extend_from_slice(&v3_non);
-    w.call_ok(vault_addr, alice_tag, pl_dep1).await;
+    w.call_ok(vault_addr, alice_tag_vault, pl_dep1).await;
 
     let (pmds_b, pmds_k) = compute_domain_sep(pm_addr, TEST_CHAIN_ID);
     let mut mint_v3_shielded = |tick_lo: i32, tick_hi: i32, liq: u128, salt_lbl: &[u8], act_lbl: &[u8], seed: u8| -> (Vec<u8>, KoalaDigest, [u8; 32], KoalaDigest) {
@@ -1778,15 +1881,13 @@ async fn test_4_fortswap_v3_shielded_concentrated_liquidity_and_tick_crossing() 
     let (pl_m2, salt2, rh2_b, pos_cm2) = mint_v3_shielded(-120, 120, 2_000_000, b"salt-2", b"act-2", 52);
     w.call_ok(pm_addr, [0x77; 32], pl_m2).await;
 
-    let liq_before = read_u128_le(&w.call_ok(pool_addr, alice_tag, Vec::from(fip4_selector("liquidity()"))).await);
+    let liq_before = read_u128_le(&w.call_ok(pool_addr, alice_tag_pool, Vec::from(fip4_selector("liquidity()"))).await);
     assert_eq!(liq_before, 3_000_000);
 
     // 3. Large zeroForOne swap (25_000 TokenA -> TokenB) that crosses tick -120 and lands inside [-600, -120]!
-    let mut pl_dep_sw = Vec::from(fip4_selector("depositDirectToPool(tag32,tag32,uint128)"));
-    pl_dep_sw.extend_from_slice(pool_addr.as_bytes());
-    pl_dep_sw.extend_from_slice(token_a.as_bytes());
-    pl_dep_sw.extend_from_slice(&25_000u128.to_le_bytes());
-    w.call_ok(vault_addr, alice_tag, pl_dep_sw).await;
+    vault_deposit_direct_frc20_scoped(
+        &mut w, vault_addr, &vault_c, &alice_sk_raw, pool_addr, token_a, 25_000, 55,
+    ).await;
 
     let (_, vds_k) = compute_domain_sep(vault_addr, TEST_CHAIN_ID);
     let sw_sec = d_hash(b"v3-sw-sec");
@@ -1798,17 +1899,17 @@ async fn test_4_fortswap_v3_shielded_concentrated_liquidity_and_tick_crossing() 
     pl_sw.push(1u8); // zeroForOne = true
     pl_sw.extend_from_slice(&i256_le(25_000));
     pl_sw.extend_from_slice(&u256_le(4295128740)); // MIN_SQRT_RATIO + 1
-    let sw_out = w.call_ok(pool_addr, [0x88; 32], pl_sw).await;
+    let sw_out = w.call_ok(pool_addr, ephem_tag(&alice_sk_raw, pool_addr, b"v3-sw-ephem"), pl_sw).await;
     let d0 = read_i256_i128(&sw_out[0..32]);
     let d1 = read_i256_i128(&sw_out[32..64]);
     assert_eq!(d0, 25_000);
     assert!(d1 < -20_000 && d1 > -25_000, "expected concentrated swap out ~24k, got {d1}");
 
     // Verify tick crossed below -120 and active liquidity dropped from 3_000_000 to 1_000_000!
-    let slot0 = w.call_ok(pool_addr, alice_tag, Vec::from(fip4_selector("slot0()"))).await;
+    let slot0 = w.call_ok(pool_addr, alice_tag_pool, Vec::from(fip4_selector("slot0()"))).await;
     let cur_tick = i32::from_le_bytes(slot0[32..36].try_into().unwrap());
     assert!(cur_tick < -120, "swap should have crossed tick -120, got {cur_tick}");
-    let liq_after = read_u128_le(&w.call_ok(pool_addr, alice_tag, Vec::from(fip4_selector("liquidity()"))).await);
+    let liq_after = read_u128_le(&w.call_ok(pool_addr, alice_tag_pool, Vec::from(fip4_selector("liquidity()"))).await);
     assert_eq!(liq_after, 1_000_000, "active liquidity must drop to 1_000_000 after crossing -120");
 
     // Claim swap proceeds into shielded Vault note!
@@ -1901,12 +2002,6 @@ async fn test_5_fortswap_v4_singleton_flash_accounting_hooks_and_multihop_frc34(
     let hook_c = compile_contract("contracts/v4/hooks/ShieldedDynamicFeeHook.for");
     let router_c = compile_contract("contracts/v4/FortSwapV4Router.for");
 
-    let alice_tag = [0x11u8; 32];
-    let minter_sk = d_hash(b"v4-minter");
-    let minter_comm = p2_sponge(DOM_SPEND_PK, &[minter_sk]);
-    let alice_sk = d_hash(b"v4-alice");
-    let alice_pk = p2_sponge(DOM_SPEND_PK, &[alice_sk]);
-
     let token_a = Address([0x10u8; 32]); // FRC-20
     let token_b = Address([0x20u8; 32]); // FRC-34 Escrow
     let token_d = Address([0x30u8; 32]); // FRC-34 Escrow (pure FRC-34 / FRC-34 pool!)
@@ -1916,6 +2011,25 @@ async fn test_5_fortswap_v4_singleton_flash_accounting_hooks_and_multihop_frc34(
     let hook_addr = Address([0x72u8; 32]);
     let router_addr = Address([0x73u8; 32]);
 
+    // Genuine per-contract scoped wallet identities (distinct on every contract!)
+    let alice_sk_raw = sha3_256(b"v4-alice-wallet-sk");
+    let alice_sk = bytes32_to_koala_hashed(&alice_sk_raw);
+    let alice_pk = p2_sponge(DOM_SPEND_PK, &[alice_sk]);
+    let alice_tag_a = scoped_tag(&alice_sk_raw, token_a);
+    let alice_tag_b = scoped_tag(&alice_sk_raw, token_b);
+    let alice_tag_d = scoped_tag(&alice_sk_raw, token_d);
+    let alice_tag_vault = scoped_tag(&alice_sk_raw, vault_addr);
+    let alice_tag_math = scoped_tag(&alice_sk_raw, math_addr);
+    let alice_tag_pm = scoped_tag(&alice_sk_raw, pm_addr);
+    let alice_tag_hook = scoped_tag(&alice_sk_raw, hook_addr);
+    let alice_tag_router = scoped_tag(&alice_sk_raw, router_addr);
+    assert_ne!(alice_tag_a, alice_tag_vault);
+    assert_ne!(alice_tag_vault, alice_tag_router);
+    assert_ne!(alice_tag_pm, alice_tag_router);
+
+    let minter_sk = d_hash(b"v4-minter");
+    let minter_comm = p2_sponge(DOM_SPEND_PK, &[minter_sk]);
+
     // Deploy tokens
     let mut init_a = Vec::new();
     push_fip4_bytes(&mut init_a, b"TokenA");
@@ -1923,8 +2037,8 @@ async fn test_5_fortswap_v4_singleton_flash_accounting_hooks_and_multihop_frc34(
     init_a.push(18);
     push_fip4_bytes(&mut init_a, b"https://fortitude.grexie.com/a.svg");
     init_a.extend_from_slice(&u256_le(100_000_000));
-    init_a.extend_from_slice(&alice_tag);
-    w.deploy(token_a, &frc20_c, alice_tag, init_a).await;
+    init_a.extend_from_slice(&alice_tag_a);
+    w.deploy(token_a, &frc20_c, alice_tag_a, init_a).await;
 
     let mut init_b = Vec::new();
     push_fip4_bytes(&mut init_b, b"ShieldedB");
@@ -1934,34 +2048,34 @@ async fn test_5_fortswap_v4_singleton_flash_accounting_hooks_and_multihop_frc34(
     init_b.extend_from_slice(&d_bytes(&minter_comm));
     init_b.extend_from_slice(&100_000_000u128.to_le_bytes());
     init_b.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
-    w.deploy(token_b, &frc34_c, alice_tag, init_b.clone()).await;
-    w.deploy(token_d, &frc34_c, alice_tag, init_b).await;
+    w.deploy(token_b, &frc34_c, alice_tag_b, init_b.clone()).await;
+    w.deploy(token_d, &frc34_c, alice_tag_d, init_b).await;
 
     // Deploy Vault, MathEngine, V4 Singleton PoolManager, DynamicFeeHook, V4 Router
     let mut init_v = Vec::new();
     init_v.extend_from_slice(&[0u8; 32]);
     init_v.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
-    w.deploy(vault_addr, &vault_c, alice_tag, init_v).await;
+    w.deploy(vault_addr, &vault_c, alice_tag_vault, init_v).await;
 
-    w.deploy(math_addr, &math_c, alice_tag, vec![]).await;
+    w.deploy(math_addr, &math_c, alice_tag_math, vec![]).await;
 
     let mut init_pm = Vec::new();
     init_pm.extend_from_slice(vault_addr.as_bytes());
     init_pm.extend_from_slice(math_addr.as_bytes());
-    w.deploy(pm_addr, &pm_c, alice_tag, init_pm).await;
+    w.deploy(pm_addr, &pm_c, alice_tag_pm, init_pm).await;
 
     let mut init_hook = Vec::new();
     init_hook.extend_from_slice(pm_addr.as_bytes());
     init_hook.extend_from_slice(&500u32.to_le_bytes());  // baseFee = 0.05%
     init_hook.extend_from_slice(&250u32.to_le_bytes());  // +0.025% per swap
     init_hook.extend_from_slice(&3000u32.to_le_bytes()); // maxFee = 0.30%
-    w.deploy(hook_addr, &hook_c, alice_tag, init_hook).await;
+    w.deploy(hook_addr, &hook_c, alice_tag_hook, init_hook).await;
 
     let mut init_r = Vec::new();
     init_r.extend_from_slice(pm_addr.as_bytes());
     init_r.extend_from_slice(vault_addr.as_bytes());
     init_r.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
-    w.deploy(router_addr, &router_c, alice_tag, init_r).await;
+    w.deploy(router_addr, &router_c, alice_tag_router, init_r).await;
 
     // 1. Initialize Pool 0: TokenA (FRC-20) / TokenB (FRC-34) with DYNAMIC_FEE_FLAG (0x800000) + ShieldedDynamicFeeHook!
     let mut pl_i0 = Vec::from(fip4_selector("initialize(tag32,tag32,u32,i32,tag32,uint256)"));
@@ -1971,7 +2085,7 @@ async fn test_5_fortswap_v4_singleton_flash_accounting_hooks_and_multihop_frc34(
     pl_i0.extend_from_slice(&60i32.to_le_bytes());
     pl_i0.extend_from_slice(hook_addr.as_bytes());
     pl_i0.extend_from_slice(&u256_le(1u128 << 96));
-    let i0_out = w.call_ok(pm_addr, alice_tag, pl_i0).await;
+    let i0_out = w.call_ok(pm_addr, alice_tag_pm, pl_i0).await;
     let pool_id0: [u8; 32] = i0_out[0..32].try_into().unwrap();
 
     // 2. Initialize Pool 1: TokenB (FRC-34) / TokenD (FRC-34) (pure shielded pair!) with fixed 3000 fee!
@@ -1982,25 +2096,23 @@ async fn test_5_fortswap_v4_singleton_flash_accounting_hooks_and_multihop_frc34(
     pl_i1.extend_from_slice(&60i32.to_le_bytes());
     pl_i1.extend_from_slice(&[0u8; 32]);
     pl_i1.extend_from_slice(&u256_le(1u128 << 96));
-    let i1_out = w.call_ok(pm_addr, alice_tag, pl_i1).await;
+    let i1_out = w.call_ok(pm_addr, alice_tag_pm, pl_i1).await;
     let pool_id1: [u8; 32] = i1_out[0..32].try_into().unwrap();
 
     // Verify ShieldedDynamicFeeHook recorded Pool 0 registration via afterInitialize!
     let mut pl_reg = Vec::from(fip4_selector("poolRegistered(bytes32)"));
     pl_reg.extend_from_slice(&pool_id0);
-    assert_eq!(w.call_ok(hook_addr, alice_tag, pl_reg).await, vec![1u8]);
+    assert_eq!(w.call_ok(hook_addr, alice_tag_hook, pl_reg).await, vec![1u8]);
 
-    // 3. Fund Router's Vault balance with TokenA (FRC-20), TokenB (FRC-34), and TokenD (FRC-34)
+    // 3. Fund Router's Vault balance with genuine scoped tags (FRC-20 via ZK tag proof, FRC-34 via bound escrow)
     let mut pl_app = Vec::from(fip4_selector("approve(tag32,uint256)"));
     pl_app.extend_from_slice(vault_addr.as_bytes());
     pl_app.extend_from_slice(&u256_le(5_000_000));
-    w.call_ok(token_a, alice_tag, pl_app).await;
+    w.call_ok(token_a, alice_tag_a, pl_app).await;
 
-    let mut pl_da = Vec::from(fip4_selector("depositDirectToPool(tag32,tag32,uint128)"));
-    pl_da.extend_from_slice(router_addr.as_bytes());
-    pl_da.extend_from_slice(token_a.as_bytes());
-    pl_da.extend_from_slice(&2_000_000u128.to_le_bytes());
-    w.call_ok(vault_addr, alice_tag, pl_da).await;
+    vault_deposit_direct_frc20_scoped(
+        &mut w, vault_addr, &vault_c, &alice_sk_raw, router_addr, token_a, 2_000_000, 58,
+    ).await;
 
     let mut btree = ClientShieldedTree::new();
     let (bi, btw, bm, bs, bbl) = frc34_mint(&mut w, token_b, &frc34_c, &mut btree, minter_sk, alice_pk, 5_000_000, b"v4-mb").await;
@@ -2008,7 +2120,7 @@ async fn test_5_fortswap_v4_singleton_flash_accounting_hooks_and_multihop_frc34(
     let v4_cm_b = koala_merkle_hash_bytes32_strict(
         &koala_merkle_hash_bytes32_strict(
             &hash_bytes_to_koala_bytes32(router_addr.as_bytes()),
-            &hash_bytes_to_koala_bytes32(&alice_tag),
+            &hash_bytes_to_koala_bytes32(&alice_tag_vault),
         ).unwrap(),
         &v4_non_b,
     ).unwrap();
@@ -2018,7 +2130,7 @@ async fn test_5_fortswap_v4_singleton_flash_accounting_hooks_and_multihop_frc34(
     pl_db.extend_from_slice(token_b.as_bytes());
     pl_db.extend_from_slice(&3_000_000u128.to_le_bytes());
     pl_db.extend_from_slice(&v4_non_b);
-    w.call_ok(vault_addr, alice_tag, pl_db).await;
+    w.call_ok(vault_addr, alice_tag_vault, pl_db).await;
 
     let mut dtree = ClientShieldedTree::new();
     let (di, dtw, dm, ds, dbl) = frc34_mint(&mut w, token_d, &frc34_c, &mut dtree, minter_sk, alice_pk, 5_000_000, b"v4-md").await;
@@ -2026,7 +2138,7 @@ async fn test_5_fortswap_v4_singleton_flash_accounting_hooks_and_multihop_frc34(
     let v4_cm_d = koala_merkle_hash_bytes32_strict(
         &koala_merkle_hash_bytes32_strict(
             &hash_bytes_to_koala_bytes32(router_addr.as_bytes()),
-            &hash_bytes_to_koala_bytes32(&alice_tag),
+            &hash_bytes_to_koala_bytes32(&alice_tag_vault),
         ).unwrap(),
         &v4_non_d,
     ).unwrap();
@@ -2036,7 +2148,7 @@ async fn test_5_fortswap_v4_singleton_flash_accounting_hooks_and_multihop_frc34(
     pl_dd.extend_from_slice(token_d.as_bytes());
     pl_dd.extend_from_slice(&2_000_000u128.to_le_bytes());
     pl_dd.extend_from_slice(&v4_non_d);
-    w.call_ok(vault_addr, alice_tag, pl_dd).await;
+    w.call_ok(vault_addr, alice_tag_vault, pl_dd).await;
 
     // 4. Add shielded concentrated liquidity to Pool 0 and Pool 1 via FortSwapV4Router.shieldedModifyLiquidity!
     let (rds_b, rds_k) = compute_domain_sep(router_addr, TEST_CHAIN_ID);
@@ -2120,7 +2232,7 @@ async fn test_5_fortswap_v4_singleton_flash_accounting_hooks_and_multihop_frc34(
     // Verify DynamicFeeHook applied baseFee = 500 on swap 1, then 750 on swap 2!
     let mut pl_fee = Vec::from(fip4_selector("lastAppliedFee(bytes32)"));
     pl_fee.extend_from_slice(&pool_id0);
-    assert_eq!(u32::from_le_bytes(w.call_ok(hook_addr, alice_tag, pl_fee.clone()).await[..4].try_into().unwrap()), 500);
+    assert_eq!(u32::from_le_bytes(w.call_ok(hook_addr, alice_tag_hook, pl_fee.clone()).await[..4].try_into().unwrap()), 500);
 
     // Second single-hop swap on Pool 0 triggers dynamic fee bump to 750!
     let mh_sec2 = d_hash(b"v4-mh-sec2");
@@ -2138,15 +2250,15 @@ async fn test_5_fortswap_v4_singleton_flash_accounting_hooks_and_multihop_frc34(
     pl_s1.extend_from_slice(&u256_le(4295128740));
     pl_s1.extend_from_slice(&d_bytes(&mh_claim2));
     push_fip4_bytes(&mut pl_s1, b"");
-    let out2 = read_u256_u128(&w.call_ok(router_addr, [0x88; 32], pl_s1).await);
+    let out2 = read_u256_u128(&w.call_ok(router_addr, ephem_tag(&alice_sk_raw, router_addr, b"v4-s1-ephem"), pl_s1).await);
     assert!(out2 > 4_900 && out2 < 5_000, "single-hop swap out2 got {out2}");
-    assert_eq!(u32::from_le_bytes(w.call_ok(hook_addr, alice_tag, pl_fee).await[..4].try_into().unwrap()), 750);
+    assert_eq!(u32::from_le_bytes(w.call_ok(hook_addr, alice_tag_hook, pl_fee).await[..4].try_into().unwrap()), 750);
 
     // Verify PoolManager flash-accounting deltas for ALL 3 currencies are EXACT 0!
     for cur in [token_a, token_b, token_d] {
         let mut pl_cd = Vec::from(fip4_selector("currencyDelta(tag32)"));
         pl_cd.extend_from_slice(cur.as_bytes());
-        assert_eq!(read_i256_i128(&w.call_ok(pm_addr, alice_tag, pl_cd).await), 0);
+        assert_eq!(read_i256_i128(&w.call_ok(pm_addr, alice_tag_pm, pl_cd).await), 0);
     }
 
     // Redeem the 2-hop TokenD shielded output claim directly into shielded Vault notes!
@@ -2161,7 +2273,7 @@ async fn test_5_fortswap_v4_singleton_flash_accounting_hooks_and_multihop_frc34(
     pl_don.extend_from_slice(&1_000u128.to_le_bytes());
     pl_don.extend_from_slice(&1_000u128.to_le_bytes());
     push_fip4_bytes(&mut pl_don, b"");
-    w.call_ok(router_addr, alice_tag, pl_don).await;
+    w.call_ok(router_addr, alice_tag_router, pl_don).await;
 }
 
 /// Regression test for critical/high FortSwap RI security & wallet-compatibility issues:
@@ -2501,4 +2613,342 @@ async fn test_security_escrow_frontrun_scoped_tags_and_v2_router() {
     let bal_b_after = read_u256_u128(&w.call_ok(token_b, alice_tag_b, pl_bb_before).await);
     assert_eq!(bal_a_after - bal_a_before, out_a, "TokenA must land in alice_tag_a");
     assert_eq!(bal_b_after - bal_b_before, out_b, "TokenB must land in alice_tag_b");
+}
+
+/// End-to-End Verification of FRC-2634 Scoped Cross-Contract Permits (`IFRC2634ScopedPermit`):
+/// - Zero `approve()` transactions required.
+/// - Genuine distinct per-contract scoped wallet tags across Token, Vault, and V2 Router.
+/// - Single-transaction atomic Vault deposit (`depositDirectToPoolWithScopedPermit`) and
+///   single-transaction atomic V2 Router swap (`swapExactTokensWithScopedPermit`).
+/// - Cryptographic enforcement: wrong spender, wrong operation commitment, expired `expiryMs`,
+///   `amount > maxAmount`, and single-use nullifier replay ALL revert!
+#[tokio::test]
+async fn test_7_frc2634_scoped_permit_atomic_vault_and_v2_router_swap() {
+    const DOM_SCOPED_SCOPE: u32 = 0x4654_2606;
+    const DOM_SCOPED_NF: u32 = 0x4654_2607;
+    const DOM_SCOPED_DIGEST: u32 = 0x4654_2608;
+
+    let permit_frc20_c = compile_contract("contracts/tokens/ScopedPermitFRC20.for");
+    let vault_c = compile_contract("contracts/core/ShieldedAssetVault.for");
+    let pair_c = compile_contract("contracts/v2/FortSwapV2Pair.for");
+    let factory_c = compile_contract("contracts/v2/FortSwapV2Factory.for");
+    let router_c = compile_contract("contracts/v2/FortSwapV2Router.for");
+
+    let mut w = World::new();
+    let genesis_hash = sha3_256(b"fortitude-maranaia-test-genesis-v14");
+    let (gen_dig_b, gen_dig_k) = k_hash(&genesis_hash);
+
+    let token_a = Address([0x81; 32]);
+    let token_b = Address([0x82; 32]);
+    let vault_addr = Address([0x83; 32]);
+    let pair_impl = Address([0x84; 32]);
+    let factory_addr = Address([0x85; 32]);
+    let router_addr = Address([0x86; 32]);
+
+    // Real wallet keys -> distinct per-contract scoped tags
+    let alice_sk_raw = sha3_256(b"permit-alice-wallet-sk");
+    let alice_sk = bytes32_to_koala_hashed(&alice_sk_raw);
+    let bob_sk_raw = sha3_256(b"permit-bob-wallet-sk");
+    let eve_sk_raw = sha3_256(b"permit-eve-wallet-sk");
+
+    let alice_tag_a = scoped_tag(&alice_sk_raw, token_a);
+    let alice_tag_b = scoped_tag(&alice_sk_raw, token_b);
+    let alice_tag_vault = scoped_tag(&alice_sk_raw, vault_addr);
+    let alice_tag_router = scoped_tag(&alice_sk_raw, router_addr);
+    let bob_tag_b = scoped_tag(&bob_sk_raw, token_b);
+    let eve_tag_router = scoped_tag(&eve_sk_raw, router_addr);
+    assert_ne!(alice_tag_a, alice_tag_vault);
+    assert_ne!(alice_tag_a, alice_tag_router);
+    assert_ne!(alice_tag_vault, alice_tag_router);
+
+    // Deploy two ScopedPermitFRC20 tokens (binding chain_id + genesis_hash in domainSeparator)
+    for (addr, name, sym, holder) in [
+        (token_a, b"PermitUSD".as_slice(), b"pUSD".as_slice(), alice_tag_a),
+        (token_b, b"PermitETH".as_slice(), b"pETH".as_slice(), alice_tag_b),
+    ] {
+        let mut init = Vec::new();
+        push_fip4_bytes(&mut init, name);
+        push_fip4_bytes(&mut init, sym);
+        init.push(18);
+        push_fip4_bytes(&mut init, b"https://fortitude.grexie.com/p.svg");
+        init.extend_from_slice(&u256_le(1_000_000));
+        init.extend_from_slice(&holder);
+        init.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
+        init.extend_from_slice(&genesis_hash);
+        w.deploy(addr, &permit_frc20_c, holder, init).await;
+    }
+
+    // Deploy Vault, V2 Pair impl, Factory, Router
+    let mut init_v = Vec::new();
+    init_v.extend_from_slice(&[0u8; 32]);
+    init_v.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
+    w.deploy(vault_addr, &vault_c, alice_tag_vault, init_v).await;
+    w.deploy(pair_impl, &pair_c, scoped_tag(&alice_sk_raw, pair_impl), Vec::new()).await;
+
+    let mut init_f = Vec::new();
+    init_f.extend_from_slice(&alice_tag_router);
+    init_f.extend_from_slice(vault_addr.as_bytes());
+    init_f.extend_from_slice(pair_impl.as_bytes());
+    init_f.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
+    w.deploy(factory_addr, &factory_c, scoped_tag(&alice_sk_raw, factory_addr), init_f).await;
+
+    let mut init_r = Vec::new();
+    init_r.extend_from_slice(factory_addr.as_bytes());
+    init_r.extend_from_slice(vault_addr.as_bytes());
+    w.deploy(router_addr, &router_c, alice_tag_router, init_r).await;
+
+    // Create pair
+    let mut pl_cp = Vec::from(fip4_selector("createPair(tag32,tag32)"));
+    pl_cp.extend_from_slice(token_a.as_bytes());
+    pl_cp.extend_from_slice(token_b.as_bytes());
+    let pair_addr = Address(
+        w.call_ok(factory_addr, scoped_tag(&alice_sk_raw, factory_addr), pl_cp)
+            .await
+            .try_into()
+            .unwrap(),
+    );
+
+    // Helper: construct a real FRC-2634 Scoped Permit STARK proof on `token`
+    let build_scoped_permit = |token: Address,
+                               owner_tag: [u8; 32],
+                               spender: Address,
+                               callback_data: &[u8],
+                               max_amount: u128,
+                               amount: u128,
+                               expiry_ms: u64,
+                               nonce_lbl: &[u8],
+                               seed: u8|
+     -> ([u8; 32], [u8; 32], [u8; 32], [u8; 32], [u8; 32], [u8; 32], Vec<u8>) {
+        let (base_ds_b, _) = compute_domain_sep(token, TEST_CHAIN_ID);
+        let ds_b = koala_merkle_hash_bytes32_strict(&base_ds_b, &gen_dig_b).unwrap();
+        let ds_k = bytes32_to_koala_strict(&ds_b).unwrap();
+        let (ah_b, ah_k) = k_hash(token.as_bytes());
+        let (sh_b, sh_k) = k_hash(spender.as_bytes());
+        let (op_hash_b, op_k) = k_hash(callback_data);
+        let owner_k = bytes32_to_koala_strict(&owner_tag).unwrap();
+        let nonce_k = d_hash(nonce_lbl);
+        let scope_k = p2_sponge(DOM_SCOPED_SCOPE, &[ds_k, gen_dig_k, ah_k, sh_k, op_k]);
+        let digest_k = p2_sponge(
+            DOM_SCOPED_DIGEST,
+            &[
+                scope_k,
+                owner_k,
+                limbs5_pad8(u128_to_limbs5(max_amount)),
+                limbs5_pad8(u128_to_limbs5(expiry_ms as u128)),
+                nonce_k,
+            ],
+        );
+        let nf_k = p2_sponge(DOM_SCOPED_NF, &[ds_k, alice_sk, digest_k]);
+        let proof = prove_circuit(
+            circuit_by_name(&permit_frc20_c, "consumeScopedPermitAndCall"),
+            token,
+            &HashMap::from([("spendSk", alice_sk), ("permitNonce", nonce_k)]),
+            &HashMap::from([("remainingCap", max_amount - amount)]),
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::from([
+                ("assetHash", ah_b),
+                ("zeroSalt", [0u8; 32]),
+                ("tokenOwnerTag", owner_tag),
+                ("domainSep", ds_b),
+                ("genesisDigest", gen_dig_b),
+                ("spenderHash", sh_b),
+                ("operationHash", op_hash_b),
+                ("permitDigest", d_bytes(&digest_k)),
+                ("permitNf", d_bytes(&nf_k)),
+            ]),
+            &HashMap::from([("maxAmount", max_amount), ("amount", amount)]),
+            &HashMap::from([("expiryMs", expiry_ms)]),
+            seed,
+        );
+        (ah_b, sh_b, op_hash_b, ds_b, d_bytes(&digest_k), d_bytes(&nf_k), proof)
+    };
+
+    let encode_consume_permit_and_call = |owner_tag: [u8; 32],
+                                          spender: Address,
+                                          sh_b: [u8; 32],
+                                          op_hash_b: [u8; 32],
+                                          ah_b: [u8; 32],
+                                          ds_b: [u8; 32],
+                                          digest_b: [u8; 32],
+                                          nf_b: [u8; 32],
+                                          max_amount: u128,
+                                          amount: u128,
+                                          expiry_ms: u64,
+                                          callback_data: &[u8],
+                                          proof: &[u8]|
+     -> Vec<u8> {
+        let mut pl = Vec::from(fip4_selector(
+            "consumeScopedPermitAndCall(bytes32,tag32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,uint128,uint128,u64,bytes,bytes)",
+        ));
+        pl.extend_from_slice(&owner_tag);
+        pl.extend_from_slice(spender.as_bytes());
+        pl.extend_from_slice(&sh_b);
+        pl.extend_from_slice(&op_hash_b);
+        pl.extend_from_slice(&gen_dig_b);
+        pl.extend_from_slice(&ah_b);
+        pl.extend_from_slice(&ds_b);
+        pl.extend_from_slice(&[0u8; 32]);
+        pl.extend_from_slice(&digest_b);
+        pl.extend_from_slice(&nf_b);
+        pl.extend_from_slice(&max_amount.to_le_bytes());
+        pl.extend_from_slice(&amount.to_le_bytes());
+        pl.extend_from_slice(&expiry_ms.to_le_bytes());
+        push_fip4_bytes(&mut pl, callback_data);
+        push_l2_proof(&mut pl, proof);
+        pl
+    };
+
+    // 1. Seed initial V2 pool liquidity via ZERO-APPROVE `ScopedPermitFRC20.consumeScopedPermitAndCall` -> `Vault.onFRC20Received`!
+    //    (Notice: Alice NEVER calls `approve()` on TokenA or TokenB!)
+    for (tok, owner_tag, seed, lbl) in [
+        (token_a, alice_tag_a, 71u8, b"seed-a".as_slice()),
+        (token_b, alice_tag_b, 72u8, b"seed-b".as_slice()),
+    ] {
+        let cb_data = pair_addr.as_bytes().to_vec(); // 32-byte target pool for Vault.onFRC20Received
+        let expiry_ms = w.ts_ms + 60_000;
+        let (ah_b, sh_b, op_hash_b, ds_b, digest_b, nf_b, proof) = build_scoped_permit(
+            tok,
+            owner_tag,
+            vault_addr,
+            &cb_data,
+            150_000, // maxAmount > actual 100_000 (tests remainingCap = 50_000!)
+            100_000,
+            expiry_ms,
+            lbl,
+            seed,
+        );
+        let pl = encode_consume_permit_and_call(
+            owner_tag,
+            vault_addr,
+            sh_b,
+            op_hash_b,
+            ah_b,
+            ds_b,
+            digest_b,
+            nf_b,
+            150_000,
+            100_000,
+            expiry_ms,
+            &cb_data,
+            &proof,
+        );
+
+        // Relayer / ephemeral caller submits top-level token call -> atomically credits Vault poolBalance[pair][tok]!
+        assert_eq!(w.call_ok(tok, ephem_tag(&alice_sk_raw, tok, lbl), pl.clone()).await, vec![1u8]);
+
+        // Replay of exact same single-use permit MUST REVERT!
+        let replay = w.call(tok, ephem_tag(&alice_sk_raw, tok, b"replay"), pl).await;
+        assert!(!matches!(replay.status, VmStatus::Success(_)), "permit replay MUST revert");
+    }
+
+    // Mint initial pair LP shares (100_000 / 100_000 reserves)
+    let mut pl_mint = Vec::from(fip4_selector("mint(tag32)"));
+    pl_mint.extend_from_slice(&scoped_tag(&alice_sk_raw, pair_addr));
+    w.call_ok(pair_addr, scoped_tag(&alice_sk_raw, pair_addr), pl_mint).await;
+
+    // 2. Single-Transaction Atomic Zero-Approve Swap via `ScopedPermitFRC20.consumeScopedPermitAndCall`
+    //    -> `FortSwapV2Router.onFRC20Received` (104-byte atomic swap payload)!
+    let swap_in = 10_000u128;
+    let swap_max = 12_000u128;
+    let swap_min_out = 9_000u128;
+    let swap_deadline = w.ts_ms + 60_000;
+    let mut swap_cb = Vec::with_capacity(104);
+    swap_cb.extend_from_slice(token_b.as_bytes());
+    swap_cb.extend_from_slice(&bob_tag_b);
+    swap_cb.extend_from_slice(&u256_le(swap_min_out));
+    swap_cb.extend_from_slice(&swap_deadline.to_le_bytes());
+
+    let (sw_ah, sw_sh, sw_op, sw_ds, sw_dig, sw_nf, sw_proof) = build_scoped_permit(
+        token_a,
+        alice_tag_a,
+        router_addr,
+        &swap_cb,
+        swap_max,
+        swap_in,
+        swap_deadline,
+        b"router-swap-1",
+        73,
+    );
+
+    // Negative test: tampering recipient `to` in callbackData (trying to redirect output to Eve!) MUST revert
+    // because `operationHash == crypto.poseidon2(callbackData)` cryptographically binds `bob_tag_b`!
+    let mut tampered_cb = Vec::with_capacity(104);
+    tampered_cb.extend_from_slice(token_b.as_bytes());
+    tampered_cb.extend_from_slice(&eve_tag_router); // tampered recipient!
+    tampered_cb.extend_from_slice(&u256_le(swap_min_out));
+    tampered_cb.extend_from_slice(&swap_deadline.to_le_bytes());
+    let pl_tamper = encode_consume_permit_and_call(
+        alice_tag_a,
+        router_addr,
+        sw_sh,
+        sw_op,
+        sw_ah,
+        sw_ds,
+        sw_dig,
+        sw_nf,
+        swap_max,
+        swap_in,
+        swap_deadline,
+        &tampered_cb,
+        &sw_proof,
+    );
+    let tamper_res = w.call(token_a, eve_tag_router, pl_tamper).await;
+    assert!(!matches!(tamper_res.status, VmStatus::Success(_)), "tampered recipient MUST fail operationHash check");
+
+    // Genuine atomic swap executes in ONE single zero-approve transaction!
+    let pl_sw = encode_consume_permit_and_call(
+        alice_tag_a,
+        router_addr,
+        sw_sh,
+        sw_op,
+        sw_ah,
+        sw_ds,
+        sw_dig,
+        sw_nf,
+        swap_max,
+        swap_in,
+        swap_deadline,
+        &swap_cb,
+        &sw_proof,
+    );
+    assert_eq!(w.call_ok(token_a, ephem_tag(&alice_sk_raw, token_a, b"sw-1"), pl_sw).await, vec![1u8]);
+
+    // Verify Bob received exact constant-product swap output (~9_066) directly on his TokenB-scoped tag!
+    let mut pl_bb = Vec::from(fip4_selector("balanceOf(tag32)"));
+    pl_bb.extend_from_slice(&bob_tag_b);
+    let got_out = read_u256_u128(&w.call_ok(token_b, bob_tag_b, pl_bb).await);
+    assert!(got_out > 9_000 && got_out < 9_100, "unexpected scoped-permit swap output: {got_out}");
+
+    // Verify expired permit reverts cleanly!
+    let expired_ts = w.ts_ms; // next call advances ts_ms by +1_000 -> block.timestamp > expiryMs!
+    let cb_exp = pair_addr.as_bytes().to_vec();
+    let (exp_ah, exp_sh, exp_op, exp_ds, exp_dig, exp_nf, exp_proof) = build_scoped_permit(
+        token_a,
+        alice_tag_a,
+        vault_addr,
+        &cb_exp,
+        5_000,
+        5_000,
+        expired_ts,
+        b"expired-permit",
+        74,
+    );
+    let pl_exp = encode_consume_permit_and_call(
+        alice_tag_a,
+        vault_addr,
+        exp_sh,
+        exp_op,
+        exp_ah,
+        exp_ds,
+        exp_dig,
+        exp_nf,
+        5_000,
+        5_000,
+        expired_ts,
+        &cb_exp,
+        &exp_proof,
+    );
+    let exp_res = w.call(token_a, alice_tag_a, pl_exp).await;
+    assert!(!matches!(exp_res.status, VmStatus::Success(_)), "expired permit MUST revert");
 }

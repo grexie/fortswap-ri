@@ -58,26 +58,53 @@ contract FortSwapV2Router is IFRC20Receiver, IFRC165 {
         require(block.timestamp <= deadlineMs, "V2Router: EXPIRED");
     }
 
-    /// @notice Atomic push-deposit from an `IFRC20Push` token (`data` = 32-byte beneficiary router tag).
+    /// @notice Atomic receiver hook for BOTH `IFRC20Push.transferAndCall` and `IFRC2634ScopedPermit.consumeScopedPermitAndCall`:
+    ///         - `data.length == 32`: credits `userCredit[beneficiary][token] += amount` (push deposit).
+    ///         - `data.length == 104`: `(tokenOut, to, amountOutMin, deadlineMs)` — executes a single-transaction
+    ///           atomic swap directly into `to` (zero prior `approve()`, zero pre-deposit, zero front-running!).
     function onFRC20Received(tag32 from, uint256 amount, bytes memory data) external returns (bytes4) {
         require(from != tag32(0), "V2Router: zero sender");
         require(amount > 0 && amount <= uint256(type(uint128).max), "V2Router: invalid amount");
-        require(data.length == 32, "V2Router: data must be 32-byte beneficiary tag");
+        require(data.length == 32 || data.length == 104, "V2Router: invalid receiver data");
         tag32 token = msg.sender;
         uint256 curBal = IFRC20(token).balanceOf(this.address);
         require(curBal >= trackedRouterFrc20[token] + amount, "V2Router: push delta mismatch");
         trackedRouterFrc20[token] = curBal;
-
-        tag32 beneficiary = abi.decode(data, (tag32));
-        require(beneficiary != tag32(0), "V2Router: zero beneficiary");
 
         // Forward immediately into Vault under this router's pool credit.
         require(IFRC20(token).approve(vault, amount), "V2Router: approve failed");
         require(IFortSwapVault(vault).depositDirectToPool(this.address, token, uint128(amount)), "V2Router: vault deposit failed");
         trackedRouterFrc20[token] = IFRC20(token).balanceOf(this.address);
 
-        userCredit[beneficiary][token] += uint128(amount);
-        emit CreditDeposited(beneficiary, token, uint128(amount));
+        if (data.length == 32) {
+            tag32 beneficiary = abi.decode(data, (tag32));
+            require(beneficiary != tag32(0), "V2Router: zero beneficiary");
+            userCredit[beneficiary][token] += uint128(amount);
+            emit CreditDeposited(beneficiary, token, uint128(amount));
+            return FRC20_RECEIVER_OK;
+        }
+
+        // Single-tx atomic swap: `abi.encode(tokenOut, to, amountOutMin, deadlineMs)` (104 bytes)
+        (tag32 tokenOut, tag32 to, uint256 amountOutMin, uint64 deadlineMs) = abi.decode(
+            data,
+            (tag32, tag32, uint256, uint64)
+        );
+        _ensureDeadline(deadlineMs);
+        require(to != tag32(0), "V2Router: zero to");
+        tag32 pair = IFortSwapV2Factory(factory).getPair(token, tokenOut);
+        require(pair != tag32(0), "V2Router: pair not found");
+        tag32 t0 = IFortSwapV2Pair(pair).token0();
+        (uint128 r0, uint128 r1, ) = IFortSwapV2Pair(pair).getReserves();
+        uint256 reserveIn = token == t0 ? uint256(r0) : uint256(r1);
+        uint256 reserveOut = token == t0 ? uint256(r1) : uint256(r0);
+        uint256 amountOut = getAmountOut(amount, reserveIn, reserveOut);
+        require(amountOut >= amountOutMin, "V2Router: INSUFFICIENT_OUTPUT_AMOUNT");
+
+        require(IFortSwapVault(vault).poolTransferCredit(token, pair, uint128(amount)), "V2Router: fund pair failed");
+        uint256 out0 = token == t0 ? 0 : amountOut;
+        uint256 out1 = token == t0 ? amountOut : 0;
+        IFortSwapV2Pair(pair).swap(out0, out1, to, bytes(""));
+        emit RouterSwap(from, pair, token, tokenOut, amount, amountOut);
         return FRC20_RECEIVER_OK;
     }
 
