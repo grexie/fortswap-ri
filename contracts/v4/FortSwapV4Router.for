@@ -49,6 +49,16 @@ contract FortSwapV4Router is IUnlockCallback, IFRC165 {
         require(paid == uint256(amount), "V4R: settle mismatch");
     }
 
+    function _consumeAndSettle(tag32 currency, bytes32 intentHash, uint128 amount) internal {
+        IFortSwapVault(vault).consumeBoundFunding(currency, intentHash, amount);
+        _settleToPoolManager(currency, amount);
+    }
+
+    function _verifyPoolCurrencies(bytes32 poolId, tag32 currency0, tag32 currency1) internal view {
+        (tag32 pm0, tag32 pm1, ) = IFortSwapV4PoolManager(poolManager).getPoolCurrencies(poolId);
+        require(pm0 == currency0 && pm1 == currency1, "V4R: currency mismatch");
+    }
+
     /// @notice Executes a single-hop V4 swap where input was pre-funded into this Router's Vault credit
     ///         (e.g., via `ShieldedAssetVault.shieldedFundPool`) and output is emitted as an unlinkable shielded claim.
     function swapSingleShielded(
@@ -115,7 +125,7 @@ contract FortSwapV4Router is IUnlockCallback, IFRC165 {
         emit ShieldedV4MultiHopSwap(poolId0, poolId1, uint256(amountIn), amountOut, claimCommitment);
     }
 
-    /// @notice Public/Router-scoped liquidity modification settled via Vault credit and shielded claims.
+    /// @notice Public/Router-scoped liquidity modification settled via intent-bound Vault credit and shielded claims.
     function modifyLiquidity(
         bytes32 poolId,
         tag32 currency0,
@@ -128,6 +138,7 @@ contract FortSwapV4Router is IUnlockCallback, IFRC165 {
         bytes32 claimCommitment1,
         bytes memory hookData
     ) external returns (int256 delta0, int256 delta1) {
+        _verifyPoolCurrencies(poolId, currency0, currency1);
         bytes32 salt = sha3(abi.encode(msg.sender, positionSalt));
         bytes memory payload = abi.encode(
             uint8(3),
@@ -147,23 +158,30 @@ contract FortSwapV4Router is IUnlockCallback, IFRC165 {
     }
 
     /// @notice FIP-114 Level 2 Shielded V4 Liquidity Modification:
-    ///         LP proves knowledge of `spendSk` opening `positionCommitment` in ZK without exposing any wallet address!
+    ///         LP proves knowledge of `spendSk` opening `positionCommitment` in ZK AND cryptographically binds
+    ///         `(currency0, currency1, absLiquidityDelta, isAdd, hookDataHash, amount0Bound, amount1Bound, deadlineMs)`
+    ///         so relayers/front-runners can NEVER tamper with liquidity size, direction, currencies, or `hookData`.
+    ///         - On add (`isAdd == true`): `amount0Bound`/`amount1Bound` (if > 0) enforce max token input caps.
+    ///         - On remove (`isAdd == false`): `amount0Bound`/`amount1Bound` enforce min token output slippage guards.
     shielded external function shieldedModifyLiquidity(
         private bytes32 spendSk,
         private bytes32 positionSalt,
         private bytes32 actionNonce,
-        bytes32 poolId,
         tag32 currency0,
         tag32 currency1,
         bytes32 domainSep,
         bytes32 rangeHash,
         bytes32 positionCommitment,
         bytes32 actionNf,
-        int32 tickLower,
-        int32 tickUpper,
-        int128 liquidityDelta,
+        uint128 absLiquidityDelta,
+        bool isAdd,
+        bytes32 hookDataHash,
+        uint128 amount0Bound,
+        uint128 amount1Bound,
+        uint64 deadlineMs,
         bytes32 claimCommitment0,
         bytes32 claimCommitment1,
+        bytes memory rangeData,
         bytes memory hookData,
         bytes memory zkProof
     ) returns (int256 delta0, int256 delta1) {
@@ -171,15 +189,29 @@ contract FortSwapV4Router is IUnlockCallback, IFRC165 {
             bytes32 ownerPk = poseidon2(DOM_SPEND_PK, spendSk);
             require(poseidon2(0x46545304, domainSep, ownerPk, rangeHash, positionSalt) == positionCommitment);
             require(poseidon2(0x46545302, domainSep, spendSk, positionCommitment, actionNonce) == actionNf);
+            bind(currency0);
+            bind(currency1);
+            bind(absLiquidityDelta);
+            bind(isAdd);
+            bind(hookDataHash);
+            bind(amount0Bound);
+            bind(amount1Bound);
+            bind(deadlineMs);
             bind(claimCommitment0);
             bind(claimCommitment1);
         }
 
         require(domainSeparator != bytes32(0) && domainSep == domainSeparator, "V4R: domain mismatch");
-        require(rangeHash == crypto.poseidon2(abi.encode(poolId, tickLower, tickUpper)), "V4R: rangeHash");
+        require(block.timestamp <= deadlineMs, "V4R: expired");
+        require(absLiquidityDelta <= uint128(type(int128).max), "V4R: liq overflow");
+        require(hookDataHash == crypto.poseidon2(hookData), "V4R: hookDataHash");
+        require(rangeData.length == 40 && rangeHash == crypto.poseidon2(rangeData), "V4R: rangeHash");
+        (bytes32 poolId, int32 tickLower, int32 tickUpper) = abi.decode(rangeData, (bytes32, int32, int32));
+        _verifyPoolCurrencies(poolId, currency0, currency1);
         require(!isActionNullified[actionNf], "V4R: nf used");
         isActionNullified[actionNf] = true;
 
+        int128 liquidityDelta = isAdd ? int128(absLiquidityDelta) : -int128(absLiquidityDelta);
         bytes memory payload = abi.encode(
             uint8(3),
             poolId,
@@ -195,152 +227,185 @@ contract FortSwapV4Router is IUnlockCallback, IFRC165 {
         );
         bytes memory res = IFortSwapV4PoolManager(poolManager).unlock(payload);
         (delta0, delta1) = abi.decode(res, (int256, int256));
+        if (isAdd) {
+            if (amount0Bound > 0 && delta0 < 0) {
+                require(uint256(-delta0) <= uint256(amount0Bound), "V4R: maxIn0");
+            }
+            if (amount1Bound > 0 && delta1 < 0) {
+                require(uint256(-delta1) <= uint256(amount1Bound), "V4R: maxIn1");
+            }
+        } else {
+            require(delta0 >= int256(uint256(amount0Bound)) && delta1 >= int256(uint256(amount1Bound)), "V4R: slippage");
+        }
         emit ShieldedV4Liquidity(poolId, positionCommitment, actionNf, liquidityDelta, delta0, delta1);
     }
 
-    /// @notice Donates currency0/currency1 from Router's Vault credit directly to in-range LPs of `poolId`.
+    /// @notice Donates currency0/currency1 from intent-bound Router Vault credit directly to in-range LPs of `poolId`.
     function donate(bytes32 poolId, tag32 currency0, tag32 currency1, uint128 amount0, uint128 amount1, bytes memory hookData) external {
-        bytes memory payload = abi.encode(uint8(4), poolId, currency0, currency1, amount0, amount1, hookData);
+        _verifyPoolCurrencies(poolId, currency0, currency1);
+        bytes memory payload = abi.encode(uint8(4), poolId, currency0, currency1, amount0, amount1, msg.sender, hookData);
         IFortSwapV4PoolManager(poolManager).unlock(payload);
+    }
+
+    function _cbSwapSingle(bytes memory data) internal returns (bytes memory) {
+        (
+            ,
+            bytes32 poolId,
+            tag32 currencyIn,
+            tag32 currencyOut,
+            bool zeroForOne,
+            uint128 amountIn,
+            uint128 minAmountOut,
+            uint256 sqrtLimit,
+            bytes32 claimCommitment,
+            bytes memory hookData
+        ) = abi.decode(data, (uint8, bytes32, tag32, tag32, bool, uint128, uint128, uint256, bytes32, bytes));
+
+        (int256 d0, int256 d1) = IFortSwapV4PoolManager(poolManager).swap(
+            poolId,
+            zeroForOne,
+            -int256(uint256(amountIn)),
+            sqrtLimit,
+            hookData
+        );
+        int256 inDelta = zeroForOne ? d0 : d1;
+        int256 outDelta = zeroForOne ? d1 : d0;
+        require(inDelta < 0 && outDelta > 0, "V4R: bad swap deltas");
+        uint256 paidIn = uint256(-inDelta);
+        uint256 gotOut = uint256(outDelta);
+        require(gotOut >= uint256(minAmountOut), "V4R: slippage");
+
+        bytes32 ih1 = crypto.poseidon2(
+            abi.encode(uint8(1), poolId, currencyIn, currencyOut, zeroForOne, amountIn, minAmountOut, sqrtLimit, claimCommitment, crypto.poseidon2(hookData))
+        );
+        _consumeAndSettle(currencyIn, ih1, uint128(paidIn));
+        IFortSwapV4PoolManager(poolManager).takeToShieldedClaim(currencyOut, claimCommitment, gotOut);
+        return abi.encode(gotOut);
+    }
+
+    function _cbSwapTwoHop(bytes memory data) internal returns (bytes memory) {
+        (
+            ,
+            bytes32 poolId0,
+            bool zeroForOne0,
+            uint256 sqrtLimit0,
+            bytes32 poolId1,
+            bool zeroForOne1,
+            uint256 sqrtLimit1,
+            tag32 currencyIn2,
+            tag32 currencyOut2,
+            uint128 amountIn2,
+            uint128 minAmountOut2,
+            bytes32 claimCommitment2
+        ) = abi.decode(data, (uint8, bytes32, bool, uint256, bytes32, bool, uint256, tag32, tag32, uint128, uint128, bytes32));
+
+        bytes memory emptyHook = hex"";
+        (int256 h0d0, int256 h0d1) = IFortSwapV4PoolManager(poolManager).swap(
+            poolId0,
+            zeroForOne0,
+            -int256(uint256(amountIn2)),
+            sqrtLimit0,
+            emptyHook
+        );
+        int256 hop0In = zeroForOne0 ? h0d0 : h0d1;
+        int256 hop0Mid = zeroForOne0 ? h0d1 : h0d0;
+        require(hop0In < 0 && hop0Mid > 0, "V4R: bad hop0");
+
+        // Hop 2 consumes exact `hop0Mid` output so intermediate currency delta nets to EXACT 0!
+        (int256 h1d0, int256 h1d1) = IFortSwapV4PoolManager(poolManager).swap(
+            poolId1,
+            zeroForOne1,
+            -hop0Mid,
+            sqrtLimit1,
+            emptyHook
+        );
+        int256 hop1Out = zeroForOne1 ? h1d1 : h1d0;
+        require(hop1Out > 0, "V4R: bad hop1");
+        uint256 finalOut = uint256(hop1Out);
+        require(finalOut >= uint256(minAmountOut2), "V4R: slippage");
+
+        bytes32 ih2 = crypto.poseidon2(
+            abi.encode(uint8(2), poolId0, zeroForOne0, sqrtLimit0, poolId1, zeroForOne1, sqrtLimit1, currencyIn2, currencyOut2, amountIn2, minAmountOut2, claimCommitment2)
+        );
+        _consumeAndSettle(currencyIn2, ih2, uint128(uint256(-hop0In)));
+        IFortSwapV4PoolManager(poolManager).takeToShieldedClaim(currencyOut2, claimCommitment2, finalOut);
+        return abi.encode(finalOut);
+    }
+
+    function _cbModLiq(bytes memory data) internal returns (bytes memory) {
+        (
+            ,
+            bytes32 poolIdM,
+            tag32 cur0M,
+            tag32 cur1M,
+            bytes32 saltM,
+            int32 tickLowerM,
+            int32 tickUpperM,
+            int128 liqDeltaM,
+            bytes32 claim0M,
+            bytes32 claim1M,
+            bytes memory hookDataM
+        ) = abi.decode(data, (uint8, bytes32, tag32, tag32, bytes32, int32, int32, int128, bytes32, bytes32, bytes));
+
+        (int256 md0, int256 md1) = IFortSwapV4PoolManager(poolManager).modifyLiquidity(
+            poolIdM,
+            saltM,
+            tickLowerM,
+            tickUpperM,
+            liqDeltaM,
+            hookDataM
+        );
+        bytes32 ih3 = crypto.poseidon2(
+            abi.encode(uint8(3), poolIdM, cur0M, cur1M, saltM, tickLowerM, tickUpperM, liqDeltaM, claim0M, claim1M, crypto.poseidon2(hookDataM))
+        );
+        if (md0 < 0) {
+            _consumeAndSettle(cur0M, ih3, uint128(uint256(-md0)));
+        } else {
+            IFortSwapVault(vault).consumeBoundFunding(cur0M, ih3, 0);
+            if (md0 > 0) {
+                IFortSwapV4PoolManager(poolManager).takeToShieldedClaim(cur0M, claim0M, uint256(md0));
+            }
+        }
+        if (md1 < 0) {
+            _consumeAndSettle(cur1M, ih3, uint128(uint256(-md1)));
+        } else {
+            IFortSwapVault(vault).consumeBoundFunding(cur1M, ih3, 0);
+            if (md1 > 0) {
+                IFortSwapV4PoolManager(poolManager).takeToShieldedClaim(cur1M, claim1M, uint256(md1));
+            }
+        }
+        return abi.encode(md0, md1);
+    }
+
+    function _cbDonate(bytes memory data) internal returns (bytes memory) {
+        (
+            ,
+            bytes32 poolIdD,
+            tag32 cur0D,
+            tag32 cur1D,
+            uint128 amt0D,
+            uint128 amt1D,
+            tag32 callerD,
+            bytes memory hookDataD
+        ) = abi.decode(data, (uint8, bytes32, tag32, tag32, uint128, uint128, tag32, bytes));
+
+        IFortSwapV4PoolManager(poolManager).donate(poolIdD, uint256(amt0D), uint256(amt1D), hookDataD);
+        bytes32 ih4 = crypto.poseidon2(
+            abi.encode(uint8(4), poolIdD, cur0D, cur1D, amt0D, amt1D, callerD, crypto.poseidon2(hookDataD))
+        );
+        _consumeAndSettle(cur0D, ih4, amt0D);
+        _consumeAndSettle(cur1D, ih4, amt1D);
+        return hex"";
     }
 
     function unlockCallback(bytes memory data) external returns (bytes memory) {
         require(msg.sender == poolManager, "V4R: only PoolManager");
         require(data.length >= 1, "V4R: empty callback");
         uint8 action = uint8(data[0]);
-
-        if (action == ACT_SWAP_SINGLE) {
-            (
-                ,
-                bytes32 poolId,
-                tag32 currencyIn,
-                tag32 currencyOut,
-                bool zeroForOne,
-                uint128 amountIn,
-                uint128 minAmountOut,
-                uint256 sqrtLimit,
-                bytes32 claimCommitment,
-                bytes memory hookData
-            ) = abi.decode(data, (uint8, bytes32, tag32, tag32, bool, uint128, uint128, uint256, bytes32, bytes));
-
-            (int256 d0, int256 d1) = IFortSwapV4PoolManager(poolManager).swap(
-                poolId,
-                zeroForOne,
-                -int256(uint256(amountIn)),
-                sqrtLimit,
-                hookData
-            );
-            int256 inDelta = zeroForOne ? d0 : d1;
-            int256 outDelta = zeroForOne ? d1 : d0;
-            require(inDelta < 0 && outDelta > 0, "V4R: bad swap deltas");
-            uint256 paidIn = uint256(-inDelta);
-            uint256 gotOut = uint256(outDelta);
-            require(gotOut >= uint256(minAmountOut), "V4R: slippage");
-
-            _settleToPoolManager(currencyIn, uint128(paidIn));
-            IFortSwapV4PoolManager(poolManager).takeToShieldedClaim(currencyOut, claimCommitment, gotOut);
-            return abi.encode(gotOut);
-        }
-
-        if (action == ACT_SWAP_TWO_HOP) {
-            (
-                ,
-                bytes32 poolId0,
-                bool zeroForOne0,
-                uint256 sqrtLimit0,
-                bytes32 poolId1,
-                bool zeroForOne1,
-                uint256 sqrtLimit1,
-                tag32 currencyIn2,
-                tag32 currencyOut2,
-                uint128 amountIn2,
-                uint128 minAmountOut2,
-                bytes32 claimCommitment2
-            ) = abi.decode(data, (uint8, bytes32, bool, uint256, bytes32, bool, uint256, tag32, tag32, uint128, uint128, bytes32));
-
-            bytes memory emptyHook = hex"";
-            (int256 h0d0, int256 h0d1) = IFortSwapV4PoolManager(poolManager).swap(
-                poolId0,
-                zeroForOne0,
-                -int256(uint256(amountIn2)),
-                sqrtLimit0,
-                emptyHook
-            );
-            int256 hop0In = zeroForOne0 ? h0d0 : h0d1;
-            int256 hop0Mid = zeroForOne0 ? h0d1 : h0d0;
-            require(hop0In < 0 && hop0Mid > 0, "V4R: bad hop0");
-
-            // Hop 2 consumes exact `hop0Mid` output so intermediate currency delta nets to EXACT 0!
-            (int256 h1d0, int256 h1d1) = IFortSwapV4PoolManager(poolManager).swap(
-                poolId1,
-                zeroForOne1,
-                -hop0Mid,
-                sqrtLimit1,
-                emptyHook
-            );
-            int256 hop1Out = zeroForOne1 ? h1d1 : h1d0;
-            require(hop1Out > 0, "V4R: bad hop1");
-            uint256 finalOut = uint256(hop1Out);
-            require(finalOut >= uint256(minAmountOut2), "V4R: slippage");
-
-            _settleToPoolManager(currencyIn2, uint128(uint256(-hop0In)));
-            IFortSwapV4PoolManager(poolManager).takeToShieldedClaim(currencyOut2, claimCommitment2, finalOut);
-            return abi.encode(finalOut);
-        }
-
-        if (action == ACT_MOD_LIQ) {
-            (
-                ,
-                bytes32 poolIdM,
-                tag32 cur0M,
-                tag32 cur1M,
-                bytes32 saltM,
-                int32 tickLowerM,
-                int32 tickUpperM,
-                int128 liqDeltaM,
-                bytes32 claim0M,
-                bytes32 claim1M,
-                bytes memory hookDataM
-            ) = abi.decode(data, (uint8, bytes32, tag32, tag32, bytes32, int32, int32, int128, bytes32, bytes32, bytes));
-
-            (int256 md0, int256 md1) = IFortSwapV4PoolManager(poolManager).modifyLiquidity(
-                poolIdM,
-                saltM,
-                tickLowerM,
-                tickUpperM,
-                liqDeltaM,
-                hookDataM
-            );
-            if (md0 < 0) {
-                _settleToPoolManager(cur0M, uint128(uint256(-md0)));
-            } else if (md0 > 0) {
-                IFortSwapV4PoolManager(poolManager).takeToShieldedClaim(cur0M, claim0M, uint256(md0));
-            }
-            if (md1 < 0) {
-                _settleToPoolManager(cur1M, uint128(uint256(-md1)));
-            } else if (md1 > 0) {
-                IFortSwapV4PoolManager(poolManager).takeToShieldedClaim(cur1M, claim1M, uint256(md1));
-            }
-            return abi.encode(md0, md1);
-        }
-
-        if (action == ACT_DONATE) {
-            (
-                ,
-                bytes32 poolIdD,
-                tag32 cur0D,
-                tag32 cur1D,
-                uint128 amt0D,
-                uint128 amt1D,
-                bytes memory hookDataD
-            ) = abi.decode(data, (uint8, bytes32, tag32, tag32, uint128, uint128, bytes));
-
-            IFortSwapV4PoolManager(poolManager).donate(poolIdD, uint256(amt0D), uint256(amt1D), hookDataD);
-            _settleToPoolManager(cur0D, amt0D);
-            _settleToPoolManager(cur1D, amt1D);
-            return hex"";
-        }
-
+        if (action == ACT_SWAP_SINGLE) { return _cbSwapSingle(data); }
+        if (action == ACT_SWAP_TWO_HOP) { return _cbSwapTwoHop(data); }
+        if (action == ACT_MOD_LIQ) { return _cbModLiq(data); }
+        if (action == ACT_DONATE) { return _cbDonate(data); }
         revert("V4R: unknown action");
     }
 }

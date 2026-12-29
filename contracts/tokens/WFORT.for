@@ -7,16 +7,16 @@ import "../interfaces/IFRC2634ScopedPermit.for";
 import "../interfaces/IWFORT.for";
 
 /// @title WFORT — Immutable Wrapped Native Fortitude (`FIP-115` Custody + `IFRC20Push` + `IFRC2634ScopedPermit`)
-/// @notice Keeps native FORT custody strictly inside WFORT (`custody.balances().total == totalSupply`):
+/// @notice Keeps native FORT custody backed inside WFORT (`custody.balances().total >= totalSupply`):
 ///         - No admin, no proxy, no `receive()` (unsolicited plain FORT sends revert).
 ///         - Top-level `deposit(recipient)` and `depositAndCall(receiver, data)` wrap disclosed native FORT
 ///           via `custody.accept()`.
 ///         - `withdraw(amount, sealedEnvelope)` and `withdrawFrom(owner, amount, sealedEnvelope)` burn WFORT
 ///           and emit a CSPRNG off-chain-sealed native FORT note via `custody.emitSealedOutput(amount, sealedEnvelope)`
 ///           with canonical 1,332-byte layout and replay protection on both envelope hash and note commitment.
-///         - Implements `transferAndCall` and `consumeScopedPermitAndCall` so all FortSwap V2/V3/V4 funding
-///           paths work identically to `ScopedPermitFRC20`.
-contract WFORT is IWFORT, IFRC20Push, IFRC2634ScopedPermit, IFRC165 {
+///         - Directly inherits `IFRC20` alongside `IWFORT`, `IFRC20Push`, and `IFRC2634ScopedPermit` so
+///           `supportsInterface(0xb03c3088)` returns `true` for wallets and explorers.
+contract WFORT is IFRC20, IWFORT, IFRC20Push, IFRC2634ScopedPermit, IFRC165 {
     bytes4 private constant FRC20_RECEIVER_OK = bytes4(0x150b7a02);
     uint256 private constant SEALED_ENVELOPE_BYTES = 1332;
 
@@ -71,8 +71,11 @@ contract WFORT is IWFORT, IFRC20Push, IFRC2634ScopedPermit, IFRC165 {
     }
 
     function _assertBackingInvariant() internal view {
-        (uint128 tot, , ) = custody.balances();
-        require(uint256(tot) == totalSupply, "WFORT: backing invariant");
+        (uint128 tot, uint128 reserved, uint128 free) = custody.balances();
+        require(
+            reserved == 0 && uint256(tot) >= totalSupply && uint256(free) >= totalSupply,
+            "WFORT: backing invariant"
+        );
     }
 
     function deposit(tag32 recipient) external payable returns (uint128 amount) {
@@ -212,6 +215,7 @@ contract WFORT is IWFORT, IFRC20Push, IFRC2634ScopedPermit, IFRC165 {
             );
             require(poseidon2(0x46542607, domainSep, spendSk, permitDigest) == permitNf);
             require(maxAmount == amount + remainingCap);
+            bind(spender);
         }
 
         require(domainSeparator != bytes32(0) && domainSep == domainSeparator, "FRC2634: domain mismatch");

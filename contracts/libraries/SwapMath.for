@@ -138,6 +138,7 @@ library SwapMath {
 
     /// @notice Computes a single concentrated-liquidity swap step within one active tick range.
     ///         Supports exact input (`amountRemaining >= 0`) and exact output (`amountRemaining < 0`).
+    ///         `feePips` is denominated in hundredths of a basis point (millionths, strictly `< 1_000_000`).
     function computeSwapStep(
         uint256 sqrtRatioCurrentX96,
         uint256 sqrtRatioTargetX96,
@@ -145,6 +146,7 @@ library SwapMath {
         int256 amountRemaining,
         uint32 feePips
     ) internal pure returns (uint256 sqrtRatioNextX96, uint256 amountIn, uint256 amountOut, uint256 feeAmount) {
+        require(feePips < 1000000, "SM: bad fee");
         bool zeroForOne = sqrtRatioCurrentX96 >= sqrtRatioTargetX96;
         bool exactIn = amountRemaining >= 0;
         uint256 maxFee = 1000000;

@@ -61,6 +61,13 @@ contract FortSwapV2Factory is IFortSwapV2Factory, IFRC165 {
 
     function setFeeTo(tag32 _feeTo) external {
         require(msg.sender == feeToSetter, "V2F: FORBIDDEN");
+        if (_feeTo != tag32(0)) {
+            bool optedIn = false;
+            try IFortSwapV2FeeReceiver(_feeTo).acceptsFortSwapV2Fee() returns (bool ok) {
+                optedIn = ok;
+            } catch {}
+            require(optedIn, "V2F: feeTo must opt in");
+        }
         feeTo = _feeTo;
     }
 

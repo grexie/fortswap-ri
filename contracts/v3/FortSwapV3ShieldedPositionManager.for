@@ -33,24 +33,27 @@ contract FortSwapV3ShieldedPositionManager is IFRC165 {
         private bytes32 spendSk,
         private bytes32 positionSalt,
         private bytes32 actionNonce,
-        tag32 pool,
         bytes32 domainSep,
         bytes32 rangeHash,
         bytes32 positionCommitment,
         bytes32 actionNf,
-        int32 tickLower,
-        int32 tickUpper,
         uint128 liquidity,
+        uint64 deadlineMs,
+        bytes memory rangeData,
         bytes memory zkProof
     ) returns (uint256 amount0, uint256 amount1) {
         circuit {
             bytes32 ownerPk = poseidon2(DOM_SPEND_PK, spendSk);
             require(poseidon2(0x46545304, domainSep, ownerPk, rangeHash, positionSalt) == positionCommitment);
             require(poseidon2(0x46545302, domainSep, spendSk, positionCommitment, actionNonce) == actionNf);
+            bind(liquidity);
+            bind(deadlineMs);
         }
 
         require(domainSeparator != bytes32(0) && domainSep == domainSeparator, "V3PM: domain mismatch");
-        require(rangeHash == crypto.poseidon2(abi.encode(pool, tickLower, tickUpper)), "V3PM: rangeHash");
+        require(block.timestamp <= deadlineMs, "V3PM: expired");
+        require(rangeData.length == 40 && rangeHash == crypto.poseidon2(rangeData), "V3PM: rangeHash");
+        (tag32 pool, int32 tickLower, int32 tickUpper) = abi.decode(rangeData, (tag32, int32, int32));
         require(!isActionNullified[actionNf], "V3PM: nf used");
         isActionNullified[actionNf] = true;
 
@@ -62,28 +65,36 @@ contract FortSwapV3ShieldedPositionManager is IFRC165 {
         private bytes32 spendSk,
         private bytes32 positionSalt,
         private bytes32 actionNonce,
-        tag32 pool,
         bytes32 domainSep,
         bytes32 rangeHash,
         bytes32 positionCommitment,
         bytes32 actionNf,
-        int32 tickLower,
-        int32 tickUpper,
         uint128 liquidity,
+        uint128 amount0Min,
+        uint128 amount1Min,
+        uint64 deadlineMs,
+        bytes memory rangeData,
         bytes memory zkProof
     ) returns (uint256 amount0, uint256 amount1) {
         circuit {
             bytes32 ownerPk = poseidon2(DOM_SPEND_PK, spendSk);
             require(poseidon2(0x46545304, domainSep, ownerPk, rangeHash, positionSalt) == positionCommitment);
             require(poseidon2(0x46545302, domainSep, spendSk, positionCommitment, actionNonce) == actionNf);
+            bind(liquidity);
+            bind(amount0Min);
+            bind(amount1Min);
+            bind(deadlineMs);
         }
 
         require(domainSeparator != bytes32(0) && domainSep == domainSeparator, "V3PM: domain mismatch");
-        require(rangeHash == crypto.poseidon2(abi.encode(pool, tickLower, tickUpper)), "V3PM: rangeHash");
+        require(block.timestamp <= deadlineMs, "V3PM: expired");
+        require(rangeData.length == 40 && rangeHash == crypto.poseidon2(rangeData), "V3PM: rangeHash");
+        (tag32 pool, int32 tickLower, int32 tickUpper) = abi.decode(rangeData, (tag32, int32, int32));
         require(!isActionNullified[actionNf], "V3PM: nf used");
         isActionNullified[actionNf] = true;
 
         (amount0, amount1) = IFortSwapV3Pool(pool).burn(positionCommitment, tickLower, tickUpper, liquidity);
+        require(amount0 >= uint256(amount0Min) && amount1 >= uint256(amount1Min), "V3PM: slippage");
         emit ShieldedV3Burn(pool, positionCommitment, actionNf, tickLower, tickUpper, liquidity, amount0, amount1);
     }
 
@@ -91,17 +102,16 @@ contract FortSwapV3ShieldedPositionManager is IFRC165 {
         private bytes32 spendSk,
         private bytes32 positionSalt,
         private bytes32 actionNonce,
-        tag32 pool,
         bytes32 domainSep,
         bytes32 rangeHash,
         bytes32 positionCommitment,
         bytes32 actionNf,
         bytes32 claimCommitment0,
         bytes32 claimCommitment1,
-        int32 tickLower,
-        int32 tickUpper,
         uint128 amount0Requested,
         uint128 amount1Requested,
+        uint64 deadlineMs,
+        bytes memory rangeData,
         bytes memory zkProof
     ) returns (uint128 amount0, uint128 amount1) {
         circuit {
@@ -110,10 +120,15 @@ contract FortSwapV3ShieldedPositionManager is IFRC165 {
             require(poseidon2(0x46545302, domainSep, spendSk, positionCommitment, actionNonce) == actionNf);
             bind(claimCommitment0);
             bind(claimCommitment1);
+            bind(amount0Requested);
+            bind(amount1Requested);
+            bind(deadlineMs);
         }
 
         require(domainSeparator != bytes32(0) && domainSep == domainSeparator, "V3PM: domain mismatch");
-        require(rangeHash == crypto.poseidon2(abi.encode(pool, tickLower, tickUpper)), "V3PM: rangeHash");
+        require(block.timestamp <= deadlineMs, "V3PM: expired");
+        require(rangeData.length == 40 && rangeHash == crypto.poseidon2(rangeData), "V3PM: rangeHash");
+        (tag32 pool, int32 tickLower, int32 tickUpper) = abi.decode(rangeData, (tag32, int32, int32));
         require(!isActionNullified[actionNf], "V3PM: nf used");
         isActionNullified[actionNf] = true;
 

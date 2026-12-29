@@ -2,6 +2,7 @@
 pragma forlica ^0.8.0;
 
 import "../interfaces/IFRC165.for";
+import "../interfaces/IFRC20.for";
 import "../interfaces/IFortSwapVault.for";
 import "../interfaces/IFortSwapV2.for";
 import "../libraries/FixedPointMath.for";
@@ -9,12 +10,15 @@ import "../libraries/FixedPointMath.for";
 /// @title FortSwapV2Pair — Shielded Uniswap V2 Constant-Product AMM for Any FRC-20 / WFORT / FRC-34 Pair
 /// @notice Faithful integer-only Uniswap V2 core (x * y = k, 0.30% LP fee, optional 1/6th protocol fee,
 ///         MINIMUM_LIQUIDITY = 1000, UQ112x112 TWAP cumulative price oracles, flash swaps) upgraded with:
-///         1. Universal settlement via `ShieldedAssetVault` (FRC-20, WFORT, FRC-34Escrow, & Legacy FRC-34).
-///         2. Native FIP-114 Level 2 Shielded LP Merkle Tree (`lpNotes`) for private LP mint/transfer/burn.
-///         3. `swapToShieldedClaim` (Vault note exit) and `swapToTokenClaim` / `burnToClaims` (direct token claim exit).
-contract FortSwapV2Pair is IFortSwapV2Pair, IFRC165 {
+///         1. Universal settlement via `ShieldedAssetVault` (FRC-20, WFORT, FRC-34Escrow, & Legacy FRC-34)
+///            with MEV-safe intent-bound funding consumption (`consumeBoundFunding`).
+///         2. Exact 512-bit K-invariant arithmetic (`mul512` / `mulDiv`) across the full `uint128` reserve range.
+///         3. `IFRC20Push` (`transferAndCall`) for single-tx EOA LP deposits into `FortSwapV2Router`.
+///         4. Native FIP-114 Level 2 Shielded LP Merkle Tree (`lpNotes`) with slippage & deadline bounds.
+contract FortSwapV2Pair is IFortSwapV2Pair, IFRC20Push, IFRC165 {
     uint256 public constant MINIMUM_LIQUIDITY = 1000;
     uint256 private constant Q112 = 0x10000000000000000000000000000;
+    bytes4 private constant FRC20_RECEIVER_OK = bytes4(0x150b7a02);
 
     tag32 public factory;
     tag32 public vault;
@@ -99,6 +103,7 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC165 {
     }
 
     function transfer(tag32 to, uint256 value) external returns (bool) {
+        require(to != tag32(0), "V2: zero to");
         require(balanceOf[msg.sender] >= value, "V2: insufficient LP");
         balanceOf[msg.sender] -= value;
         balanceOf[to] += value;
@@ -107,6 +112,7 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC165 {
     }
 
     function transferFrom(tag32 from, tag32 to, uint256 value) external returns (bool) {
+        require(to != tag32(0), "V2: zero to");
         require(allowance[from][msg.sender] >= value, "V2: insufficient allowance");
         require(balanceOf[from] >= value, "V2: insufficient LP");
         allowance[from][msg.sender] -= value;
@@ -114,6 +120,23 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC165 {
         balanceOf[to] += value;
         emit Transfer(from, to, value);
         return true;
+    }
+
+    function transferAndCall(tag32 to, uint256 value, bytes memory data) external returns (bool) {
+        require(to != tag32(0), "V2: zero to");
+        tag32 from = msg.sender;
+        require(balanceOf[from] >= value, "V2: insufficient LP");
+        balanceOf[from] -= value;
+        balanceOf[to] += value;
+        emit Transfer(from, to, value);
+        bytes4 magic = IFRC20Receiver(to).onFRC20Received(from, value, data);
+        require(magic == FRC20_RECEIVER_OK, "V2: receiver rejected");
+        return true;
+    }
+
+    function _pullBoundFunding(bytes32 intentHash) internal {
+        IFortSwapVault(vault).consumeBoundFunding(token0, intentHash, type(uint128).max);
+        IFortSwapVault(vault).consumeBoundFunding(token1, intentHash, type(uint128).max);
     }
 
     function _update(uint256 balance0, uint256 balance1, uint128 _reserve0, uint128 _reserve1) internal {
@@ -165,16 +188,18 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC165 {
             balanceOf[tag32(0)] += MINIMUM_LIQUIDITY;
         } else {
             liquidity = FixedPointMath.min(
-                (amount0 * totalSupply) / uint256(_r0),
-                (amount1 * totalSupply) / uint256(_r1)
+                FixedPointMath.mulDiv(amount0, totalSupply, uint256(_r0)),
+                FixedPointMath.mulDiv(amount1, totalSupply, uint256(_r1))
             );
         }
         require(liquidity > 0, "V2: INSUFFICIENT_LIQUIDITY_MINTED");
     }
 
-    /// @notice Standard Uniswap V2 public LP mint using newly credited Vault balances.
+    /// @notice Standard Uniswap V2 public LP mint using newly credited Vault balances or intent-bound funding
+    ///         (bound strictly to `(uint8(1), msg.sender, to)` so third parties cannot front-run partial mints).
     function mint(tag32 to) external lock returns (uint256 liquidity) {
         require(to != tag32(0), "V2: zero to");
+        _pullBoundFunding(crypto.poseidon2(abi.encode(uint8(1), msg.sender, to)));
         uint128 _r0 = reserve0;
         uint128 _r1 = reserve1;
         uint256 bal0 = uint256(IFortSwapVault(vault).poolBalance(this.address, token0));
@@ -197,7 +222,7 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC165 {
 
     /// @notice FIP-114 Level 2 Shielded LP Mint: mints newly earned LP shares directly into private
     ///         KoalaBear Poseidon2 Merkle leaves (`lpNotes`) without revealing the LP's wallet address.
-    ///         Slippage-protected: `minLiquidity <= mintedLiquidity <= actualLiquidity`.
+    ///         Slippage- and deadline-protected: `minLiquidity <= mintedLiquidity <= actualLiquidity`.
     shielded external function shieldedMintLP(
         private bytes32 outStealth0,
         private bytes32 outBlind0,
@@ -208,6 +233,7 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC165 {
         bytes32 domainSep,
         uint128 mintedLiquidity,
         uint128 minLiquidity,
+        uint64 deadlineMs,
         bytes32 outCm0,
         bytes32 outCm1,
         bytes32 auxHash,
@@ -219,17 +245,20 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC165 {
             require(poseidon2(0x46545303, domainSep, outStealth1, valOut1, outBlind1) == outCm1);
             require(mintedLiquidity == valOut0 + valOut1);
             bind(minLiquidity);
+            bind(deadlineMs);
             bind(auxHash);
         }
 
         require(unlocked == 1, "V2: LOCKED");
         unlocked = 0;
         require(domainSeparator != bytes32(0) && domainSep == domainSeparator, "V2: domain mismatch");
+        require(block.timestamp <= deadlineMs, "V2: EXPIRED");
         require(mintedLiquidity > 0 && mintedLiquidity >= minLiquidity, "V2: slippage");
         require(outCm0 != outCm1, "V2: duplicate lp out");
         require(!seenLpNotes[outCm0] && !seenLpNotes[outCm1], "V2: seen lp note");
         require(auxHash == crypto.poseidon2(encryptedNotes), "V2: auxHash mismatch");
 
+        _pullBoundFunding(crypto.poseidon2(abi.encode(uint8(2), outCm0, outCm1, minLiquidity, deadlineMs)));
         uint128 _r0 = reserve0;
         uint128 _r1 = reserve1;
         uint256 bal0 = uint256(IFortSwapVault(vault).poolBalance(this.address, token0));
@@ -333,8 +362,8 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC165 {
         require(liquidity > 0, "V2: zero burn");
         feeOn = _mintFee(_r0, _r1);
         uint256 _totalSupply = totalSupply;
-        amount0 = (liquidity * bal0) / _totalSupply;
-        amount1 = (liquidity * bal1) / _totalSupply;
+        amount0 = FixedPointMath.mulDiv(liquidity, bal0, _totalSupply);
+        amount1 = FixedPointMath.mulDiv(liquidity, bal1, _totalSupply);
         require(amount0 > 0 && amount1 > 0, "V2: INSUFFICIENT_LIQUIDITY_BURNED");
         balanceOf[this.address] -= liquidity;
         totalSupply -= liquidity;
@@ -387,9 +416,9 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC165 {
         _burnFinish(_r0, _r1, feeOn, amount0, amount1, tag32(toOrClaim0));
     }
 
-    /// @notice FIP-114 Level 2 Shielded LP Burn: STARK-proves ownership of shielded LP shares, returns
-    ///         shielded change, and disburses exact proportional `(amount0, amount1)` to fresh unlinkable
-    ///         shielded claims (`claimCommitment0`, `claimCommitment1`) in `ShieldedAssetVault`.
+    /// @notice FIP-114 Level 2 Shielded LP Burn: STARK-proves ownership of shielded LP shares, enforces
+    ///         circuit-bound `amount0Min`, `amount1Min`, and `deadlineMs`, returns shielded change, and
+    ///         disburses exact proportional `(amount0, amount1)` to fresh unlinkable shielded claims.
     shielded external function shieldedBurnLP(
         private bytes32 spendSk,
         private bool active1,
@@ -410,6 +439,9 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC165 {
         bytes32 nf1,
         bytes32 changeCm,
         uint128 liquidityToBurn,
+        uint128 amount0Min,
+        uint128 amount1Min,
+        uint64 deadlineMs,
         bytes32 claimCommitment0,
         bytes32 claimCommitment1,
         bytes32 auxHash,
@@ -435,6 +467,9 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC165 {
             require(poseidon2(0x46545303, domainSep, changeStealth, valChange, changeBlind) == changeCm);
             require(compNf0 != compNf1);
             require(valIn0 + valIn1 == valChange + liquidityToBurn);
+            bind(amount0Min);
+            bind(amount1Min);
+            bind(deadlineMs);
             bind(claimCommitment0);
             bind(claimCommitment1);
             bind(auxHash);
@@ -443,6 +478,7 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC165 {
         require(unlocked == 1, "V2: LOCKED");
         unlocked = 0;
         require(domainSeparator != bytes32(0) && domainSep == domainSeparator, "V2: domain mismatch");
+        require(block.timestamp <= deadlineMs, "V2: EXPIRED");
         require(liquidityToBurn > 0, "V2: zero burn");
         require(claimCommitment0 != bytes32(0) && claimCommitment1 != bytes32(0) && claimCommitment0 != claimCommitment1, "V2: invalid claims");
         require(lpNotes.isValidRoot(anchorRoot), "V2: unknown lp root");
@@ -457,9 +493,10 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC165 {
 
         bool feeOn = _mintFee(_r0, _r1);
         uint256 _totalSupply = totalSupply;
-        amount0 = (uint256(liquidityToBurn) * bal0) / _totalSupply;
-        amount1 = (uint256(liquidityToBurn) * bal1) / _totalSupply;
+        amount0 = FixedPointMath.mulDiv(uint256(liquidityToBurn), bal0, _totalSupply);
+        amount1 = FixedPointMath.mulDiv(uint256(liquidityToBurn), bal1, _totalSupply);
         require(amount0 > 0 && amount1 > 0, "V2: INSUFFICIENT_LIQUIDITY_BURNED");
+        require(amount0 >= uint256(amount0Min) && amount1 >= uint256(amount1Min), "V2: SLIPPAGE");
 
         lpNotes.nullify(nf0);
         lpNotes.nullify(nf1);
@@ -480,10 +517,11 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC165 {
         unlocked = 1;
     }
 
-    function _finishSwap(uint128 _r0, uint128 _r1, uint256 amount0Out, uint256 amount1Out)
+    function _finishSwap(bytes32 intentHash, uint128 _r0, uint128 _r1, uint256 amount0Out, uint256 amount1Out)
         internal
         returns (uint256 amount0In, uint256 amount1In)
     {
+        _pullBoundFunding(intentHash);
         uint256 bal0 = uint256(IFortSwapVault(vault).poolBalance(this.address, token0));
         uint256 bal1 = uint256(IFortSwapVault(vault).poolBalance(this.address, token1));
         amount0In = bal0 > uint256(_r0) - amount0Out ? bal0 - (uint256(_r0) - amount0Out) : 0;
@@ -492,7 +530,9 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC165 {
 
         uint256 bal0Adj = bal0 * 1000 - amount0In * 3;
         uint256 bal1Adj = bal1 * 1000 - amount1In * 3;
-        require(bal0Adj * bal1Adj >= uint256(_r0) * uint256(_r1) * 1000000, "V2: K");
+        (uint256 lhsHi, uint256 lhsLo) = FixedPointMath.mul512(bal0Adj, bal1Adj);
+        (uint256 rhsHi, uint256 rhsLo) = FixedPointMath.mul512(uint256(_r0) * 1000, uint256(_r1) * 1000);
+        require(lhsHi > rhsHi || (lhsHi == rhsHi && lhsLo >= rhsLo), "V2: K");
 
         _update(bal0, bal1, _r0, _r1);
     }
@@ -515,12 +555,13 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC165 {
             IFortSwapV2Callee(to).fortswapV2Call(msg.sender, amount0Out, amount1Out, data);
         }
 
-        (uint256 amount0In, uint256 amount1In) = _finishSwap(_r0, _r1, amount0Out, amount1Out);
+        bytes32 ih = crypto.poseidon2(abi.encode(uint8(3), amount0Out, amount1Out, to));
+        (uint256 amount0In, uint256 amount1In) = _finishSwap(ih, _r0, _r1, amount0Out, amount1Out);
         emit Swap(msg.sender, amount0In, amount1In, amount0Out, amount1Out, to);
     }
 
-    /// @notice Shielded Uniswap V2 swap: consumes input credited via `ShieldedAssetVault.shieldedFundPool`
-    ///         and emits exact swap proceeds into unlinkable shielded Vault claim commitments (zero wallet addresses).
+    /// @notice Shielded Uniswap V2 swap: consumes intent-bound input credited via `ShieldedAssetVault.shieldedFundPool`
+    ///         (or atomic router credit) and emits exact swap proceeds into unlinkable shielded Vault claim commitments.
     function swapToShieldedClaim(
         uint256 amount0Out,
         uint256 amount1Out,
@@ -539,7 +580,8 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC165 {
             require(IFortSwapVault(vault).poolEmitShieldedClaim(token1, claimCommitment1, uint128(amount1Out)), "V2: claim1 failed");
         }
 
-        (uint256 amount0In, uint256 amount1In) = _finishSwap(_r0, _r1, amount0Out, amount1Out);
+        bytes32 ih = crypto.poseidon2(abi.encode(uint8(4), amount0Out, amount1Out, claimCommitment0, claimCommitment1));
+        (uint256 amount0In, uint256 amount1In) = _finishSwap(ih, _r0, _r1, amount0Out, amount1Out);
         emit ShieldedSwap(amount0In, amount1In, amount0Out, amount1Out, claimCommitment0, claimCommitment1);
     }
 
@@ -563,7 +605,8 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC165 {
             require(IFortSwapVault(vault).poolDisburseToClaim(token1, claim1, uint128(out1)), "V2: tclaim1 failed");
         }
 
-        (uint256 amount0In, uint256 amount1In) = _finishSwap(_r0, _r1, out0, out1);
+        bytes32 ih = crypto.poseidon2(abi.encode(uint8(5), out0, out1, claim0, claim1));
+        (uint256 amount0In, uint256 amount1In) = _finishSwap(ih, _r0, _r1, out0, out1);
         emit ShieldedSwap(amount0In, amount1In, out0, out1, claim0, claim1);
     }
 

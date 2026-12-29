@@ -94,7 +94,7 @@ interface IFRC34Escrow {
     function consumeEscrowDeposit(bytes32 depositCommitment, uint128 amount) external returns (bool);
     function transferEscrow(tag32 toContract, uint128 amount) external returns (bool);
     function openEscrowClaim(bytes32 claimCommitment, uint128 amount) external returns (bool);
-    function escrowClaimAmount(bytes32 claimCommitment) external view returns (uint128);
+    function escrowClaimAmount(tag32 fromContract, bytes32 claimCommitment) external view returns (uint128);
 }
 
 /// @title IFRC34EscrowReceiver — Explicit Opt-In Hook for Contracts Receiving Direct FRC-34 Escrow

@@ -28,11 +28,19 @@ interface IFortSwapV2Pair {
     function sync() external;
 }
 
+/// @title IFortSwapV2FeeReceiver — Explicit Opt-In Hook for Protocol Fee Receiver Contracts
+/// @notice Prevents `FortSwapV2Factory.setFeeTo` from accidentally setting an EOA tag (which differs
+///         across cloned pairs due to Fortitude's contract-scoped caller tags and would strand fees).
+interface IFortSwapV2FeeReceiver {
+    function acceptsFortSwapV2Fee() external view returns (bool);
+}
+
 interface IFortSwapV2Factory {
     function feeTo() external view returns (tag32);
     function feeToSetter() external view returns (tag32);
     function vault() external view returns (tag32);
     function pairImplementation() external view returns (tag32);
+    function chainId() external view returns (uint64);
     function getPair(tag32 tokenA, tag32 tokenB) external view returns (tag32);
     function allPairsLength() external view returns (uint64);
     function createPair(tag32 tokenA, tag32 tokenB) external returns (tag32 pair);

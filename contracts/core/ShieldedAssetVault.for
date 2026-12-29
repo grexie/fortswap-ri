@@ -11,23 +11,24 @@ import "../interfaces/IFortSwapVault.for";
 ///         - KIND_FRC20        (1): Any FRC-20 token (`0xb03c3088`, including `WFORT` for native FORT)
 ///                                  with balance-delta verification
 ///         - KIND_FRC34_ESCROW (2): Any permissionless escrow-capable FRC-34 token (`IFRC34Escrow`)
-///         - KIND_FRC34_LEGACY (3): Any unmodified FRC-34 token (`0x8aca7b37`, e.g., Maranaia `sPRV`)
-///                                  via FRC-4634 steward-attested custody & private redemption claims
 ///         Native FORT (`tag32(0)`) MUST be wrapped through immutable `WFORT` before entering the Vault.
+///         Unmodified legacy FRC-34 tokens (`KIND_FRC34_LEGACY = 3`) are accurately detected by `assetKind()`
+///         and rejected on custody entry/exit so the Vault remains 100% trustless with zero steward keys.
 ///
 ///         All internal user balances live in a single depth-20 KoalaBear Poseidon2 Merkle tree (`notes`)
 ///         with domain-separated multi-asset commitments:
 ///           `noteCm = Poseidon2(0x46545301, domainSep, assetHash, stealth, limbs5(amount), blinding)`
 ///         so swaps, LP deposits, and fee collections never expose persistent user wallet addresses.
 contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowReceiver, IFRC165 {
-    uint8 public constant KIND_NATIVE_FORT = 0;
-    uint8 public constant KIND_FRC20 = 1;
-    uint8 public constant KIND_FRC34_ESCROW = 2;
-    uint8 public constant KIND_FRC34_LEGACY = 3;
+    uint8 private constant KIND_NATIVE_FORT = 0;
+    uint8 private constant KIND_FRC20 = 1;
+    uint8 private constant KIND_FRC34_ESCROW = 2;
+    uint8 private constant KIND_FRC34_LEGACY = 3;
     bytes4 private constant FRC20_RECEIVER_OK = bytes4(0x150b7a02);
 
+    bytes32 public genesisHash;
     bytes32 public domainSeparator;
-    bytes32 public legacyStewardCommitment;
+    uint8 private _unlocked;
 
     /// Depth-20 KoalaBear Poseidon2 shielded multi-asset note tree (`ERC-6909` shielded claims).
     shielded mapping(bytes32 => uint128) private notes;
@@ -38,20 +39,22 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
     mapping(tag32 => bool) private kindInitialized;
 
     /// Tracked custody totals for balance-delta settlement on FRC34Escrow & FRC20 push tokens.
-    mapping(tag32 => uint128) public trackedEscrow;
-    mapping(tag32 => uint256) public trackedFrc20Balance;
+    mapping(tag32 => uint128) private trackedEscrow;
+    mapping(tag32 => uint256) private trackedFrc20Balance;
     /// Per-pool / per-router credited vault balances (strictly conserved against underlying custody).
     mapping(tag32 => mapping(tag32 => uint128)) public poolBalance;
+    /// Intent-bound pool funding keyed by `bk = poseidon2Compress(poseidon2Compress(poseidon2(pool), poseidon2(asset)), intentHash)`.
+    /// Single-use per `bk` (`boundUsed[bk]`), and refunds open strictly under `fromPool = tag32(bk)` so
+    /// unrelated callers/tokens can never poison a depositor's `refundClaim` namespace.
+    mapping(bytes32 => bool) private boundUsed;
+    mapping(bytes32 => uint128) private boundAmt;
+    mapping(bytes32 => bytes32) private boundRef;
+    mapping(bytes32 => uint64) private boundExp;
 
-    /// 1-to-1 unique shielded payout claims emitted by AMM pools (`poolEmitShieldedClaim`).
-    mapping(bytes32 => tag32) public claimAsset;
-    mapping(bytes32 => uint128) public claimAmount;
-    mapping(bytes32 => bool) private usedClaims;
-
-    /// Pending legacy FRC-34 steward redemption payouts (`unshieldLegacyFRC34` -> `completeLegacyRedemption`).
-    mapping(bytes32 => tag32) public legacyRedeemAsset;
-    mapping(bytes32 => uint128) public legacyRedeemAmount;
-    mapping(bytes32 => bool) private usedLegacyRedeems;
+    /// 1-to-1 unique shielded payout claims scoped by `poseidon2Compress(poseidon2(fromPool), claimCommitment)`.
+    mapping(bytes32 => tag32) private claimAss;
+    mapping(bytes32 => uint128) private claimAmt;
+    mapping(bytes32 => bool) private claimUsed;
 
     event AssetRegistered(tag32 indexed asset, uint8 kind);
     event ShieldedDeposited(tag32 indexed asset, bytes32 outCm0, bytes32 outCm1, uint128 amount, bytes32 auxHash, bytes encryptedNotes);
@@ -61,13 +64,31 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
     event ShieldedClaimMinted(bytes32 indexed claimCommitment, bytes32 indexed claimNf, tag32 indexed asset, bytes32 outCm0, bytes32 outCm1, uint128 amount, bytes32 auxHash, bytes encryptedNotes);
     event ShieldedWithdrawn(tag32 indexed asset, bytes32 indexed nf0, bytes32 indexed nf1, bytes32 changeCm, uint128 amount, bytes32 auxHash, bytes encryptedNotes);
 
-    constructor(bytes32 _legacyStewardCommitment, uint64 _chainId) {
+    function _enter() internal {
+        require(_unlocked == 1, "Vault: reentrant");
+        _unlocked = 0;
+    }
+
+    function _exit() internal {
+        _unlocked = 1;
+    }
+
+    modifier nonReentrant() {
+        _enter();
+        _;
+        _exit();
+    }
+
+    constructor(uint64 _chainId, bytes32 _genesisHash) {
         require(_chainId > 0, "Vault: zero chainId");
-        legacyStewardCommitment = _legacyStewardCommitment;
-        domainSeparator = crypto.poseidon2Compress(
+        require(_genesisHash != bytes32(0), "Vault: zero genesisHash");
+        genesisHash = _genesisHash;
+        _unlocked = 1;
+        bytes32 baseDom = crypto.poseidon2Compress(
             crypto.poseidon2(this.address),
             crypto.poseidon2(_chainId)
         );
+        domainSeparator = crypto.poseidon2Compress(baseDom, crypto.poseidon2(_genesisHash));
     }
 
     function merkleRoot() external view returns (bytes32) {
@@ -150,98 +171,196 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
         } else if (kind == KIND_FRC34_ESCROW) {
             revert("Vault: use commitment-bound FRC34 escrow deposit");
         } else {
-            revert("Vault: use shieldLegacyFRC34 for legacy FRC34");
+            revert("Vault: legacy FRC34 unsupported; use IFRC34Escrow");
         }
     }
 
-    /// @notice Atomic push-deposit hook for `IFRC20Push.transferAndCall(vault, amount, poolTag32)`.
-    ///         Solves cross-contract scoped caller tag mismatch in a single transaction with zero allowance.
-    function onFRC20Received(tag32 from, uint256 amount, bytes memory data) external returns (bytes4) {
-        require(from != tag32(0), "Vault: zero sender");
-        require(amount > 0 && amount <= uint256(type(uint128).max), "Vault: invalid amount");
-        require(data.length == 32, "Vault: data must be 32-byte target pool");
-        tag32 asset = msg.sender;
-        uint8 kind = _resolveKind(asset);
-        require(kind == KIND_FRC20, "Vault: sender not FRC20");
-        uint256 curBal = IFRC20(asset).balanceOf(this.address);
-        require(curBal >= trackedFrc20Balance[asset] + amount, "Vault: FRC20 push delta mismatch");
-        trackedFrc20Balance[asset] = curBal;
-        tag32 targetPool = abi.decode(data, (tag32));
-        require(targetPool != tag32(0), "Vault: zero pool");
-        poolBalance[targetPool][asset] += uint128(amount);
-        return FRC20_RECEIVER_OK;
+    function _boundKey(tag32 pool, tag32 asset, bytes32 intentHash) internal pure returns (bytes32) {
+        return crypto.poseidon2Compress(
+            crypto.poseidon2Compress(crypto.poseidon2(pool), crypto.poseidon2(asset)),
+            intentHash
+        );
     }
 
-    /// @notice Direct deposit of Native FORT or contract-owned FRC-20 into a pool/router's vault credit.
-    ///         For wallet-owned FRC-20 tokens (distinct per-contract scoped tags), use `onFRC20Received`
-    ///         (push) or `depositDirectToPoolFRC20WithTagProof` (ZK scoped-tag proof).
-    function depositDirectToPool(tag32 pool, tag32 asset, uint128 amount) external returns (bool) {
-        require(pool != tag32(0), "Vault: zero pool");
-        uint8 kind = _resolveKind(asset);
-        _pullUnderlying(asset, kind, amount);
-        poolBalance[pool][asset] += amount;
-        return true;
+    function _claimKey(tag32 fromPool, bytes32 claimCommitment) internal pure returns (bytes32) {
+        return crypto.poseidon2Compress(crypto.poseidon2(fromPool), claimCommitment);
     }
 
-    /// @notice Depositor-bound direct pool funding from an `IFRC34Escrow` receipt.
-    ///         Binds `depositCommitment = poseidon2Compress(poseidon2Compress(poseidon2(pool), poseidon2(msg.sender)), depositNonce)`
-    ///         so no third party can front-run or steal uncredited FRC-34 escrow between transactions.
-    function depositDirectToPoolFRC34Escrow(
+    function _checkOut2(
+        bytes32 domainSep,
+        bytes32 outCm0,
+        bytes32 outCm1,
+        bytes32 auxHash,
+        bytes memory encryptedNotes
+    ) internal view {
+        require(domainSeparator != bytes32(0) && domainSep == domainSeparator, "Vault: dom");
+        require(outCm0 != outCm1 && !seenNotes[outCm0] && !seenNotes[outCm1], "Vault: note");
+        require(auxHash == crypto.poseidon2(encryptedNotes), "Vault: aux");
+    }
+
+    function _checkSpend1(
+        bytes32 domainSep,
+        bytes32 anchorRoot,
+        bytes32 nf0,
+        bytes32 nf1,
+        bytes32 changeCm,
+        bytes32 auxHash,
+        bytes memory encryptedNotes
+    ) internal view {
+        require(domainSeparator != bytes32(0) && domainSep == domainSeparator, "Vault: dom");
+        require(notes.isValidRoot(anchorRoot), "Vault: root");
+        require(nf0 != nf1 && !seenNotes[changeCm], "Vault: nf/chg");
+        require(auxHash == crypto.poseidon2(encryptedNotes), "Vault: aux");
+    }
+
+    function _insert2(bytes32 outCm0, bytes32 outCm1) internal {
+        notes.insert(outCm0);
+        notes.insert(outCm1);
+    }
+
+    function _markOut2(bytes32 outCm0, bytes32 outCm1) internal {
+        seenNotes[outCm0] = true;
+        seenNotes[outCm1] = true;
+    }
+
+    function _spendAndInsert1(bytes32 nf0, bytes32 nf1, bytes32 changeCm) internal {
+        notes.nullify(nf0);
+        notes.nullify(nf1);
+        seenNotes[changeCm] = true;
+        notes.insert(changeCm);
+    }
+
+    function boundFundingKey(tag32 pool, tag32 asset, bytes32 intentHash) external pure returns (bytes32) {
+        return _boundKey(pool, asset, intentHash);
+    }
+
+    function boundPoolFunding(tag32 pool, tag32 asset, bytes32 intentHash) external view returns (uint128) {
+        return boundAmt[_boundKey(pool, asset, intentHash)];
+    }
+
+    function claimAmount(tag32 fromPool, bytes32 claimCommitment) external view returns (uint128) {
+        return claimAmt[_claimKey(fromPool, claimCommitment)];
+    }
+
+    function claimAsset(tag32 fromPool, bytes32 claimCommitment) external view returns (tag32) {
+        return claimAss[_claimKey(fromPool, claimCommitment)];
+    }
+
+    function _openClaim(tag32 fromPool, tag32 asset, bytes32 claimCommitment, uint128 amount) internal {
+        require(claimCommitment != bytes32(0) && amount > 0, "Vault: bad claim");
+        bytes32 ck = _claimKey(fromPool, claimCommitment);
+        if (claimUsed[ck]) {
+            require(claimAmt[ck] > 0 && claimAss[ck] == asset, "Vault: claim used");
+            claimAmt[ck] += amount;
+        } else {
+            claimUsed[ck] = true;
+            claimAss[ck] = asset;
+            claimAmt[ck] = amount;
+        }
+        emit ShieldedClaimOpened(fromPool, asset, claimCommitment, amount);
+    }
+
+    function _creditBoundFunding(
         tag32 pool,
         tag32 asset,
-        uint128 amount,
-        bytes32 depositNonce
-    ) external returns (bool) {
-        require(pool != tag32(0), "Vault: zero pool");
-        require(amount > 0, "Vault: zero amount");
-        uint8 kind = _resolveKind(asset);
-        require(kind == KIND_FRC34_ESCROW, "Vault: not FRC34Escrow");
+        bytes32 intentHash,
+        bytes32 refundClaim,
+        uint64 refundAfterMs,
+        uint128 amount
+    ) internal {
+        require(pool != tag32(0) && intentHash != bytes32(0) && refundClaim != bytes32(0), "Vault: bad bound");
+        require(refundAfterMs > block.timestamp, "Vault: expired refund");
+        bytes32 bk = _boundKey(pool, asset, intentHash);
+        require(!boundUsed[bk] && boundAmt[bk] == 0, "Vault: bound used");
+        require(!claimUsed[_claimKey(tag32(bk), refundClaim)], "Vault: refund used");
+        boundUsed[bk] = true;
+        boundAmt[bk] = amount;
+        boundRef[bk] = refundClaim;
+        boundExp[bk] = refundAfterMs;
+    }
+
+    function _consumeEscrowReceipt(tag32 pool, tag32 asset, uint128 amount, bytes32 depositNonce) internal {
+        require(pool != tag32(0) && amount > 0, "Vault: bad escrow");
+        require(_resolveKind(asset) == KIND_FRC34_ESCROW, "Vault: not FRC34Escrow");
         bytes32 depCommit = crypto.poseidon2Compress(
             crypto.poseidon2Compress(crypto.poseidon2(pool), crypto.poseidon2(msg.sender)),
             depositNonce
         );
         require(IFRC34Escrow(asset).consumeEscrowDeposit(depCommit, amount), "Vault: escrow consume failed");
         trackedEscrow[asset] += amount;
+    }
+
+    /// @notice Atomic push-deposit hook for `IFRC20Push.transferAndCall(vault, amount, data)`.
+    ///         - `32 B` : `abi.encode(tag32 targetPool)` -> credits `poolBalance[targetPool][asset]`
+    ///         - `104 B`: `abi.encode(tag32 targetPool, bytes32 intentHash, bytes32 refundClaim, uint64 refundAfterMs)`
+    ///                    -> credits intent-bound `boundPoolFunding[targetPool][asset][intentHash]`
+    function onFRC20Received(tag32 from, uint256 amount, bytes memory data) external nonReentrant returns (bytes4) {
+        require(from != tag32(0), "Vault: zero sender");
+        require(amount > 0 && amount <= uint256(type(uint128).max), "Vault: invalid amount");
+        require(data.length == 32 || data.length == 104, "Vault: bad receiver data");
+        tag32 asset = msg.sender;
+        uint8 kind = _resolveKind(asset);
+        require(kind == KIND_FRC20, "Vault: sender not FRC20");
+        uint256 curBal = IFRC20(asset).balanceOf(this.address);
+        require(curBal >= trackedFrc20Balance[asset] + amount, "Vault: FRC20 push delta mismatch");
+        trackedFrc20Balance[asset] = curBal;
+        if (data.length == 32) {
+            tag32 targetPool = abi.decode(data, (tag32));
+            require(targetPool != tag32(0), "Vault: zero pool");
+            poolBalance[targetPool][asset] += uint128(amount);
+        } else {
+            (tag32 bPool, bytes32 bIntent, bytes32 bRefund, uint64 bAfter) = abi.decode(
+                data,
+                (tag32, bytes32, bytes32, uint64)
+            );
+            _creditBoundFunding(bPool, asset, bIntent, bRefund, bAfter, uint128(amount));
+        }
+        return FRC20_RECEIVER_OK;
+    }
+
+    /// @notice Direct deposit of contract-owned FRC-20 into the calling router/pool's own vault credit (`pool == msg.sender`).
+    ///         For wallet-owned FRC-20 tokens (distinct per-contract scoped tags), use `onFRC20Received`
+    ///         (push / FRC-2634 scoped permit) or `shieldDepositFRC20WithTagProof` + `shieldedFundPool`.
+    function depositDirectToPool(tag32 pool, tag32 asset, uint128 amount) external nonReentrant returns (bool) {
+        require(pool != tag32(0) && pool == msg.sender, "Vault: self-only direct");
+        uint8 kind = _resolveKind(asset);
+        _pullUnderlying(asset, kind, amount);
         poolBalance[pool][asset] += amount;
         return true;
     }
 
-    /// @notice ZK-proven wallet FRC-20 direct pool deposit for unmodified FRC-20 tokens across distinct
-    ///         per-contract scoped caller tags: proves knowledge of `spendSk` deriving `tokenOwnerTag`
-    ///         for `asset` (`DOM_TAG_CTX = 0x46540106`, `DOM_CALLER_TAG = 0x46540107`) before pulling allowance.
-    shielded external function depositDirectToPoolFRC20WithTagProof(
-        private bytes32 spendSk,
+    /// @notice Depositor-bound direct pool funding from an `IFRC34Escrow` receipt (strictly `pool == msg.sender`, e.g. `FortSwapV2Router`).
+    ///         For 2-tx funding of external pools, use `depositDirectToPoolFRC34EscrowBound`.
+    function depositDirectToPoolFRC34Escrow(
         tag32 pool,
-        bytes32 poolHash,
         tag32 asset,
-        bytes32 assetHash,
-        bytes32 tokenOwnerTag,
-        bytes32 zeroSalt,
         uint128 amount,
-        bytes memory zkProof
-    ) returns (bool) {
-        circuit {
-            bytes32 tagCtx = poseidon2(0x46540106, assetHash, zeroSalt);
-            require(poseidon2(0x46540107, spendSk, tagCtx) == tokenOwnerTag);
-            bind(poolHash);
-            bind(amount);
-        }
-
-        require(pool != tag32(0), "Vault: zero pool");
-        require(poolHash == crypto.poseidon2(pool), "Vault: poolHash mismatch");
-        require(assetHash == crypto.poseidon2(asset), "Vault: assetHash mismatch");
-        require(zeroSalt == bytes32(0), "Vault: non-zero salt");
-        require(amount > 0, "Vault: zero amount");
-        uint8 kind = _resolveKind(asset);
-        require(kind == KIND_FRC20, "Vault: not FRC20");
-        _pullFrc20From(asset, tag32(tokenOwnerTag), amount);
+        bytes32 depositNonce
+    ) external nonReentrant returns (bool) {
+        require(pool == msg.sender, "Vault: use bound deposit");
+        _consumeEscrowReceipt(pool, asset, amount, depositNonce);
         poolBalance[pool][asset] += amount;
+        return true;
+    }
+
+    /// @notice Intent-bound direct pool funding from an `IFRC34Escrow` receipt (MEV-safe for 2-tx V2/V3/V4 funding).
+    function depositDirectToPoolFRC34EscrowBound(
+        tag32 pool,
+        tag32 asset,
+        uint128 amount,
+        bytes32 depositNonce,
+        bytes32 intentHash,
+        bytes32 refundClaim,
+        uint64 refundAfterMs
+    ) external nonReentrant returns (bool) {
+        _consumeEscrowReceipt(pool, asset, amount, depositNonce);
+        _creditBoundFunding(pool, asset, intentHash, refundClaim, refundAfterMs, amount);
         return true;
     }
 
     /// @notice ZK-proven wallet FRC-20 shielded deposit for ANY unmodified FRC-20 token across distinct
-    ///         per-contract scoped caller tags: proves ownership of `tokenOwnerTag` on `asset` and mints
-    ///         two unlinkable shielded Vault notes in one atomic transaction.
+    ///         per-contract scoped caller tags: proves ownership of `tokenOwnerTag` on `asset` with `expiryMs`
+    ///         and mints two unlinkable shielded Vault notes in one atomic transaction.
     shielded external function shieldDepositFRC20WithTagProof(
         private bytes32 spendSk,
         private bytes32 outStealth0,
@@ -255,6 +374,7 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
         bytes32 tokenOwnerTag,
         bytes32 zeroSalt,
         bytes32 domainSep,
+        uint64 expiryMs,
         uint128 amount,
         bytes32 outCm0,
         bytes32 outCm1,
@@ -268,26 +388,23 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
             require(poseidon2(0x46545301, domainSep, assetHash, outStealth0, valOut0, outBlind0) == outCm0);
             require(poseidon2(0x46545301, domainSep, assetHash, outStealth1, valOut1, outBlind1) == outCm1);
             require(amount == valOut0 + valOut1);
+            bind(asset);
+            bind(expiryMs);
             bind(auxHash);
         }
 
-        require(domainSeparator != bytes32(0) && domainSep == domainSeparator, "Vault: domain mismatch");
-        require(assetHash == crypto.poseidon2(asset), "Vault: assetHash mismatch");
-        require(zeroSalt == bytes32(0), "Vault: non-zero salt");
-        require(amount > 0, "Vault: zero amount");
-        require(outCm0 != outCm1, "Vault: duplicate output");
-        require(!seenNotes[outCm0] && !seenNotes[outCm1], "Vault: note already exists");
-        require(auxHash == crypto.poseidon2(encryptedNotes), "Vault: auxHash mismatch");
+        _enter();
+        _checkOut2(domainSep, outCm0, outCm1, auxHash, encryptedNotes);
+        require(assetHash == crypto.poseidon2(asset) && zeroSalt == bytes32(0), "Vault: tag");
+        require(block.timestamp <= expiryMs && amount > 0, "Vault: exp/amt");
 
-        uint8 kind = _resolveKind(asset);
-        require(kind == KIND_FRC20, "Vault: not FRC20");
+        require(_resolveKind(asset) == KIND_FRC20, "Vault: not FRC20");
+        _markOut2(outCm0, outCm1);
         _pullFrc20From(asset, tag32(tokenOwnerTag), amount);
 
-        seenNotes[outCm0] = true;
-        seenNotes[outCm1] = true;
-        notes.insert(outCm0);
-        notes.insert(outCm1);
+        _insert2(outCm0, outCm1);
         emit ShieldedDeposited(asset, outCm0, outCm1, amount, auxHash, encryptedNotes);
+        _exit();
         return true;
     }
 
@@ -321,32 +438,71 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
             require(poseidon2(0x46545301, domainSep, assetHash, outStealth0, valOut0, outBlind0) == outCm0);
             require(poseidon2(0x46545301, domainSep, assetHash, outStealth1, valOut1, outBlind1) == outCm1);
             require(amount == valOut0 + valOut1);
+            bind(asset);
             bind(auxHash);
         }
 
-        require(domainSeparator != bytes32(0) && domainSep == domainSeparator, "Vault: domain mismatch");
-        require(assetHash == crypto.poseidon2(asset), "Vault: assetHash mismatch");
-        require(amount > 0, "Vault: zero amount");
-        require(outCm0 != outCm1, "Vault: duplicate output");
-        require(!seenNotes[outCm0] && !seenNotes[outCm1], "Vault: note already exists");
-        require(auxHash == crypto.poseidon2(encryptedNotes), "Vault: auxHash mismatch");
+        _enter();
+        _checkOut2(domainSep, outCm0, outCm1, auxHash, encryptedNotes);
+        require(assetHash == crypto.poseidon2(asset) && amount > 0, "Vault: amt/asset");
 
-        uint8 kind = _resolveKind(asset);
-        require(kind == KIND_FRC34_ESCROW, "Vault: not FRC34Escrow");
-        require(IFRC34Escrow(asset).consumeEscrowDeposit(depositCommitment, amount), "Vault: escrow consume failed");
+        require(_resolveKind(asset) == KIND_FRC34_ESCROW, "Vault: not FRC34Escrow");
+        _markOut2(outCm0, outCm1);
+        notes.nullify(depositNf);
+        require(IFRC34Escrow(asset).consumeEscrowDeposit(depositCommitment, amount), "Vault: escrow");
         trackedEscrow[asset] += amount;
 
-        notes.nullify(depositNf);
-        seenNotes[outCm0] = true;
-        seenNotes[outCm1] = true;
-        notes.insert(outCm0);
-        notes.insert(outCm1);
+        _insert2(outCm0, outCm1);
         emit ShieldedDeposited(asset, outCm0, outCm1, amount, auxHash, encryptedNotes);
+        _exit();
         return true;
     }
 
+    /// @notice Target pool/router consumes intent-bound funding for `intentHash`.
+    ///         If `requiredAmount == type(uint128).max`, consumes 100% into `poolBalance[msg.sender][asset]`
+    ///         and returns the consumed amount. Otherwise consumes exact `requiredAmount` and refunds any
+    ///         `(funded - requiredAmount)` surplus into the depositor's pre-bound Vault claim (returns refund).
+    function consumeBoundFunding(tag32 asset, bytes32 intentHash, uint128 requiredAmount) external nonReentrant returns (uint128) {
+        tag32 target = msg.sender;
+        bytes32 bk = _boundKey(target, asset, intentHash);
+        uint128 funded = boundAmt[bk];
+        if (funded == 0) {
+            return 0;
+        }
+        bytes32 rClaim = boundRef[bk];
+        boundAmt[bk] = 0;
+        boundRef[bk] = bytes32(0);
+        boundExp[bk] = 0;
+        if (requiredAmount == type(uint128).max) {
+            poolBalance[target][asset] += funded;
+            return funded;
+        }
+        require(funded >= requiredAmount, "Vault: low bound");
+        if (requiredAmount > 0) {
+            poolBalance[target][asset] += requiredAmount;
+        }
+        uint128 refundAmount = funded - requiredAmount;
+        if (refundAmount > 0) {
+            _openClaim(tag32(bk), asset, rClaim, refundAmount);
+        }
+        return refundAmount;
+    }
+
+    /// @notice Permissionlessly refunds expired unconsumed bound funding into the depositor's pre-bound Vault claim
+    ///         scoped strictly under `fromPool = tag32(boundFundingKey(target, asset, intentHash))`.
+    function refundExpiredBoundFunding(tag32 target, tag32 asset, bytes32 intentHash) external nonReentrant returns (uint128 refunded) {
+        bytes32 bk = _boundKey(target, asset, intentHash);
+        refunded = boundAmt[bk];
+        require(refunded > 0 && block.timestamp > boundExp[bk], "Vault: refund locked");
+        bytes32 rClaim = boundRef[bk];
+        boundAmt[bk] = 0;
+        boundRef[bk] = bytes32(0);
+        boundExp[bk] = 0;
+        _openClaim(tag32(bk), asset, rClaim, refunded);
+    }
+
     /// @notice Moves credited vault balance from calling pool/router (`msg.sender`) to another pool/router.
-    function poolTransferCredit(tag32 asset, tag32 toPool, uint128 amount) external returns (bool) {
+    function poolTransferCredit(tag32 asset, tag32 toPool, uint128 amount) external nonReentrant returns (bool) {
         require(toPool != tag32(0), "Vault: zero toPool");
         require(amount > 0, "Vault: zero amount");
         tag32 fromPool = msg.sender;
@@ -356,25 +512,20 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
         return true;
     }
 
-    /// @notice Pool converts credited vault balance into a 1-to-1 unlinkable shielded payout claim.
-    function poolEmitShieldedClaim(tag32 asset, bytes32 claimCommitment, uint128 amount) external returns (bool) {
-        require(claimCommitment != bytes32(0), "Vault: zero claim");
-        require(amount > 0, "Vault: zero amount");
-        require(!usedClaims[claimCommitment], "Vault: claim already used");
+    /// @notice Pool converts credited vault balance into a 1-to-1 unlinkable shielded payout claim
+    ///         scoped strictly under `(msg.sender, claimCommitment)`.
+    function poolEmitShieldedClaim(tag32 asset, bytes32 claimCommitment, uint128 amount) external nonReentrant returns (bool) {
         tag32 fromPool = msg.sender;
         require(poolBalance[fromPool][asset] >= amount, "Vault: insufficient pool credit");
         poolBalance[fromPool][asset] -= amount;
-        usedClaims[claimCommitment] = true;
-        claimAsset[claimCommitment] = asset;
-        claimAmount[claimCommitment] = amount;
-        emit ShieldedClaimOpened(fromPool, asset, claimCommitment, amount);
+        _openClaim(fromPool, asset, claimCommitment, amount);
         return true;
     }
 
     /// @notice Pool disburses credited vault balance directly to an FRC-20 tag or an opted-in
-    ///         `IFRC34EscrowReceiver` contract (rejects bare wallet tags for FRC-34 so escrow cannot be stranded).
-    function poolDisburseDirect(tag32 asset, tag32 recipient, uint128 amount) external returns (bool) {
-        require(recipient != tag32(0), "Vault: zero recipient");
+    ///         `IFRC34EscrowReceiver` contract (rejects self-disburse and bare wallet tags for FRC-34).
+    function poolDisburseDirect(tag32 asset, tag32 recipient, uint128 amount) external nonReentrant returns (bool) {
+        require(recipient != tag32(0) && recipient != this.address, "Vault: invalid recipient");
         require(amount > 0, "Vault: zero amount");
         tag32 fromPool = msg.sender;
         require(poolBalance[fromPool][asset] >= amount, "Vault: insufficient pool credit");
@@ -403,7 +554,7 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
     ///         without an intermediate Vault note (linkable to the swap/burn tx; use `poolEmitShieldedClaim`
     ///         for stronger unlinkability via Vault notes). For FRC-20 legs, transfers directly to
     ///         `tag32(tokenClaimCommitment)` so mixed FRC-20/FRC-34 pairs settle in one call.
-    function poolDisburseToClaim(tag32 asset, bytes32 tokenClaimCommitment, uint128 amount) external returns (bool) {
+    function poolDisburseToClaim(tag32 asset, bytes32 tokenClaimCommitment, uint128 amount) external nonReentrant returns (bool) {
         require(tokenClaimCommitment != bytes32(0), "Vault: zero claim");
         require(amount > 0, "Vault: zero amount");
         tag32 fromPool = msg.sender;
@@ -411,6 +562,7 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
         uint8 kind = _resolveKind(asset);
         poolBalance[fromPool][asset] -= amount;
         if (kind == KIND_FRC20) {
+            require(tag32(tokenClaimCommitment) != this.address, "Vault: self disburse");
             bool ok20 = IFRC20(asset).transfer(tag32(tokenClaimCommitment), uint256(amount));
             require(ok20, "Vault: FRC20 transfer failed");
             trackedFrc20Balance[asset] = IFRC20(asset).balanceOf(this.address);
@@ -424,7 +576,7 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
         return true;
     }
 
-    /// @notice Shields FRC-20, FRC-34Escrow, or Native FORT into two fresh unlinkable shielded Vault notes.
+    /// @notice Shields contract-owned FRC-20 into two fresh unlinkable shielded Vault notes.
     shielded external function shieldDeposit(
         private bytes32 outStealth0,
         private bytes32 outBlind0,
@@ -446,76 +598,21 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
             require(poseidon2(0x46545301, domainSep, assetHash, outStealth0, valOut0, outBlind0) == outCm0);
             require(poseidon2(0x46545301, domainSep, assetHash, outStealth1, valOut1, outBlind1) == outCm1);
             require(amount == valOut0 + valOut1);
+            bind(asset);
             bind(auxHash);
         }
 
-        require(domainSeparator != bytes32(0) && domainSep == domainSeparator, "Vault: domain mismatch");
-        require(assetHash == crypto.poseidon2(asset), "Vault: assetHash mismatch");
-        require(outCm0 != outCm1, "Vault: duplicate output");
-        require(!seenNotes[outCm0] && !seenNotes[outCm1], "Vault: note already exists");
-        require(auxHash == crypto.poseidon2(encryptedNotes), "Vault: auxHash mismatch");
+        _enter();
+        _checkOut2(domainSep, outCm0, outCm1, auxHash, encryptedNotes);
+        require(assetHash == crypto.poseidon2(asset), "Vault: asset");
 
         uint8 kind = _resolveKind(asset);
+        _markOut2(outCm0, outCm1);
         _pullUnderlying(asset, kind, amount);
 
-        seenNotes[outCm0] = true;
-        seenNotes[outCm1] = true;
-        notes.insert(outCm0);
-        notes.insert(outCm1);
+        _insert2(outCm0, outCm1);
         emit ShieldedDeposited(asset, outCm0, outCm1, amount, auxHash, encryptedNotes);
-        return true;
-    }
-
-    /// @notice Steward-attested deposit for unmodified legacy FRC-34 tokens (0x8aca7b37, FRC-4634 pattern).
-    shielded external function shieldLegacyFRC34(
-        private bytes32 stewardSk,
-        private bytes32 depositNonce,
-        private bytes32 outStealth0,
-        private bytes32 outBlind0,
-        private uint128 valOut0,
-        private bytes32 outStealth1,
-        private bytes32 outBlind1,
-        private uint128 valOut1,
-        tag32 asset,
-        bytes32 assetHash,
-        bytes32 tokenRoot,
-        bytes32 domainSep,
-        bytes32 stewardComm,
-        bytes32 depositNf,
-        uint128 amount,
-        bytes32 outCm0,
-        bytes32 outCm1,
-        bytes32 auxHash,
-        bytes memory encryptedNotes,
-        bytes memory zkProof
-    ) returns (bool) {
-        circuit {
-            require(poseidon2(DOM_SPEND_PK, stewardSk) == stewardComm);
-            require(poseidon2(0x46545308, domainSep, stewardSk, assetHash, amount, depositNonce) == depositNf);
-            require(poseidon2(0x46545301, domainSep, assetHash, outStealth0, valOut0, outBlind0) == outCm0);
-            require(poseidon2(0x46545301, domainSep, assetHash, outStealth1, valOut1, outBlind1) == outCm1);
-            require(amount == valOut0 + valOut1);
-            bind(tokenRoot);
-            bind(auxHash);
-        }
-
-        require(domainSeparator != bytes32(0) && domainSep == domainSeparator, "Vault: domain mismatch");
-        require(legacyStewardCommitment != bytes32(0) && stewardComm == legacyStewardCommitment, "Vault: bad steward");
-        require(assetHash == crypto.poseidon2(asset), "Vault: assetHash mismatch");
-        require(amount > 0, "Vault: zero amount");
-        require(outCm0 != outCm1, "Vault: duplicate output");
-        require(!seenNotes[outCm0] && !seenNotes[outCm1], "Vault: note already exists");
-        require(auxHash == crypto.poseidon2(encryptedNotes), "Vault: auxHash mismatch");
-        uint8 kind = _resolveKind(asset);
-        require(kind == KIND_FRC34_LEGACY, "Vault: not legacy FRC34");
-        require(IFRC34(asset).isValidRoot(tokenRoot), "Vault: invalid FRC34 root");
-
-        notes.nullify(depositNf);
-        seenNotes[outCm0] = true;
-        seenNotes[outCm1] = true;
-        notes.insert(outCm0);
-        notes.insert(outCm1);
-        emit ShieldedDeposited(asset, outCm0, outCm1, amount, auxHash, encryptedNotes);
+        _exit();
         return true;
     }
 
@@ -571,25 +668,22 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
             bind(auxHash);
         }
 
-        require(domainSeparator != bytes32(0) && domainSep == domainSeparator, "Vault: domain mismatch");
-        require(notes.isValidRoot(anchorRoot), "Vault: unknown root");
-        require(nf0 != nf1, "Vault: duplicate nf");
-        require(outCm0 != outCm1, "Vault: duplicate output");
-        require(!seenNotes[outCm0] && !seenNotes[outCm1], "Vault: note already exists");
-        require(auxHash == crypto.poseidon2(encryptedNotes), "Vault: auxHash mismatch");
+        _enter();
+        _checkOut2(domainSep, outCm0, outCm1, auxHash, encryptedNotes);
+        require(notes.isValidRoot(anchorRoot) && nf0 != nf1, "Vault: root/nf");
 
         notes.nullify(nf0);
         notes.nullify(nf1);
-        seenNotes[outCm0] = true;
-        seenNotes[outCm1] = true;
-        notes.insert(outCm0);
-        notes.insert(outCm1);
+        _markOut2(outCm0, outCm1);
+        _insert2(outCm0, outCm1);
         emit ShieldedNoteTransferred(assetHash, nf0, nf1, outCm0, outCm1, auxHash, encryptedNotes);
+        _exit();
         return true;
     }
 
-    /// @notice Spends shielded Vault notes to credit `poolBalance[pool][asset] += amount` with private change,
-    ///         enabling anonymous funding of any FortSwap V2 Pair, V3 Pool, or V4 PoolManager.
+    /// @notice Spends shielded Vault notes to credit intent-bound `boundPoolFunding[pool][asset][intentHash]`,
+    ///         enabling MEV-safe anonymous funding of any FortSwap V2 Pair, V3 Pool, or V4 Router.
+    ///         Unused or expired funding automatically returns to `refundClaim` (zero stranded tokens).
     shielded external function shieldedFundPool(
         private bytes32 spendSk,
         private bool active1,
@@ -613,6 +707,9 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
         bytes32 nf0,
         bytes32 nf1,
         bytes32 changeCm,
+        bytes32 intentHash,
+        bytes32 refundClaim,
+        uint64 refundAfterMs,
         uint128 amount,
         bytes32 auxHash,
         bytes memory encryptedNotes,
@@ -637,31 +734,29 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
             require(poseidon2(0x46545301, domainSep, assetHash, changeStealth, valChange, changeBlind) == changeCm);
             require(compNf0 != compNf1);
             require(valIn0 + valIn1 == valChange + amount);
+            bind(pool);
             bind(poolHash);
+            bind(asset);
+            bind(intentHash);
+            bind(refundClaim);
+            bind(refundAfterMs);
             bind(auxHash);
         }
 
-        require(domainSeparator != bytes32(0) && domainSep == domainSeparator, "Vault: domain mismatch");
-        require(pool != tag32(0), "Vault: zero pool");
-        require(poolHash == crypto.poseidon2(pool), "Vault: poolHash mismatch");
-        require(assetHash == crypto.poseidon2(asset), "Vault: assetHash mismatch");
-        require(amount > 0, "Vault: zero amount");
-        require(notes.isValidRoot(anchorRoot), "Vault: unknown root");
-        require(nf0 != nf1, "Vault: duplicate nf");
-        require(!seenNotes[changeCm], "Vault: change note exists");
-        require(auxHash == crypto.poseidon2(encryptedNotes), "Vault: auxHash mismatch");
+        _enter();
+        _checkSpend1(domainSep, anchorRoot, nf0, nf1, changeCm, auxHash, encryptedNotes);
+        require(pool != tag32(0) && poolHash == crypto.poseidon2(pool), "Vault: pool");
+        require(assetHash == crypto.poseidon2(asset) && amount > 0, "Vault: asset/amt");
 
-        notes.nullify(nf0);
-        notes.nullify(nf1);
-        seenNotes[changeCm] = true;
-        notes.insert(changeCm);
-        poolBalance[pool][asset] += amount;
+        _spendAndInsert1(nf0, nf1, changeCm);
+        _creditBoundFunding(pool, asset, intentHash, refundClaim, refundAfterMs, amount);
         emit ShieldedPoolFunded(pool, asset, nf0, nf1, changeCm, amount, auxHash, encryptedNotes);
+        _exit();
         return true;
     }
 
-    /// @notice Redeems a pool-emitted `claimCommitment` directly into fresh shielded Vault notes (zero dust loss,
-    ///         100% slippage immune, zero wallet address linkability).
+    /// @notice Redeems a pool-emitted `(fromPool, claimCommitment)` directly into fresh shielded Vault notes
+    ///         (zero dust loss, 100% slippage immune, zero wallet address linkability).
     shielded external function shieldedClaimToNote(
         private bytes32 claimSecret,
         private bytes32 claimNonce,
@@ -671,6 +766,8 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
         private bytes32 outStealth1,
         private bytes32 outBlind1,
         private uint128 valOut1,
+        tag32 fromPool,
+        bytes32 fromPoolHash,
         bytes32 domainSep,
         bytes32 assetHash,
         bytes32 claimCommitment,
@@ -684,35 +781,33 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
     ) returns (bool) {
         circuit {
             require(poseidon2(0x46545306, domainSep, claimSecret, claimNonce) == claimCommitment);
-            require(poseidon2(0x46545307, domainSep, claimSecret, claimCommitment) == claimNf);
+            require(poseidon2(0x46545307, domainSep, claimSecret, fromPoolHash, claimCommitment) == claimNf);
             require(poseidon2(0x46545301, domainSep, assetHash, outStealth0, valOut0, outBlind0) == outCm0);
             require(poseidon2(0x46545301, domainSep, assetHash, outStealth1, valOut1, outBlind1) == outCm1);
             require(amount == valOut0 + valOut1);
+            bind(fromPool);
             bind(auxHash);
         }
 
-        require(domainSeparator != bytes32(0) && domainSep == domainSeparator, "Vault: domain mismatch");
-        uint128 owed = claimAmount[claimCommitment];
-        tag32 asset = claimAsset[claimCommitment];
-        require(owed > 0 && owed == amount, "Vault: invalid claim");
-        require(assetHash == crypto.poseidon2(asset), "Vault: assetHash mismatch");
-        require(outCm0 != outCm1, "Vault: duplicate output");
-        require(!seenNotes[outCm0] && !seenNotes[outCm1], "Vault: note already exists");
-        require(auxHash == crypto.poseidon2(encryptedNotes), "Vault: auxHash mismatch");
+        _enter();
+        _checkOut2(domainSep, outCm0, outCm1, auxHash, encryptedNotes);
+        require(fromPool != tag32(0) && fromPoolHash == crypto.poseidon2(fromPool), "Vault: pool");
+        bytes32 ck = _claimKey(fromPool, claimCommitment);
+        uint128 owed = claimAmt[ck];
+        tag32 asset = claimAss[ck];
+        require(owed > 0 && owed == amount && assetHash == crypto.poseidon2(asset), "Vault: claim");
 
         notes.nullify(claimNf);
-        claimAmount[claimCommitment] = 0;
-        seenNotes[outCm0] = true;
-        seenNotes[outCm1] = true;
-        notes.insert(outCm0);
-        notes.insert(outCm1);
+        claimAmt[ck] = 0;
+        _markOut2(outCm0, outCm1);
+        _insert2(outCm0, outCm1);
         emit ShieldedClaimMinted(claimCommitment, claimNf, asset, outCm0, outCm1, amount, auxHash, encryptedNotes);
+        _exit();
         return true;
     }
 
-    /// @notice Withdraws shielded Vault notes back to underlying FRC-20 (`recipientOrClaim` = fresh tag32),
-    ///         FRC-34Escrow (`recipientOrClaim` = fresh `claimCommitment` opened on the FRC-34 token!),
-    ///         or Legacy FRC-34 (`recipientOrClaim` = fresh `claimCommitment` for steward settlement).
+    /// @notice Withdraws shielded Vault notes back to underlying FRC-20 (`recipientOrClaim` = fresh tag32)
+    ///         or FRC-34Escrow (`recipientOrClaim` = fresh `claimCommitment` opened on the FRC-34 token!).
     shielded external function shieldedWithdraw(
         private bytes32 spendSk,
         private bool active1,
@@ -760,27 +855,22 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
             require(poseidon2(0x46545301, domainSep, assetHash, changeStealth, valChange, changeBlind) == changeCm);
             require(compNf0 != compNf1);
             require(valIn0 + valIn1 == valChange + amount);
+            bind(asset);
+            bind(poseidon2Bytes(recipientOrClaim));
             bind(recipientHash);
             bind(auxHash);
         }
 
-        require(domainSeparator != bytes32(0) && domainSep == domainSeparator, "Vault: domain mismatch");
-        require(assetHash == crypto.poseidon2(asset), "Vault: assetHash mismatch");
-        require(recipientOrClaim != bytes32(0), "Vault: zero recipient");
-        require(recipientHash == crypto.poseidon2(recipientOrClaim), "Vault: recipientHash mismatch");
-        require(amount > 0, "Vault: zero amount");
-        require(notes.isValidRoot(anchorRoot), "Vault: unknown root");
-        require(nf0 != nf1, "Vault: duplicate nf");
-        require(!seenNotes[changeCm], "Vault: change note exists");
-        require(auxHash == crypto.poseidon2(encryptedNotes), "Vault: auxHash mismatch");
+        _enter();
+        _checkSpend1(domainSep, anchorRoot, nf0, nf1, changeCm, auxHash, encryptedNotes);
+        require(assetHash == crypto.poseidon2(asset) && amount > 0, "Vault: asset/amt");
+        require(recipientOrClaim != bytes32(0) && recipientHash == crypto.poseidon2(recipientOrClaim), "Vault: rcpt");
 
-        notes.nullify(nf0);
-        notes.nullify(nf1);
-        seenNotes[changeCm] = true;
-        notes.insert(changeCm);
+        _spendAndInsert1(nf0, nf1, changeCm);
 
         uint8 kind = _resolveKind(asset);
         if (kind == KIND_FRC20) {
+            require(tag32(recipientOrClaim) != this.address, "Vault: self withdraw");
             bool okW20 = IFRC20(asset).transfer(tag32(recipientOrClaim), uint256(amount));
             require(okW20, "Vault: FRC20 withdraw failed");
             trackedFrc20Balance[asset] = IFRC20(asset).balanceOf(this.address);
@@ -789,15 +879,13 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
             bool okW34 = IFRC34Escrow(asset).openEscrowClaim(recipientOrClaim, amount);
             require(okW34, "Vault: FRC34 openEscrowClaim failed");
         } else if (kind == KIND_FRC34_LEGACY) {
-            require(!usedLegacyRedeems[recipientOrClaim], "Vault: legacy redeem used");
-            usedLegacyRedeems[recipientOrClaim] = true;
-            legacyRedeemAsset[recipientOrClaim] = asset;
-            legacyRedeemAmount[recipientOrClaim] = amount;
+            revert("Vault: legacy FRC34 unsupported; use IFRC34Escrow");
         } else {
             revert("Vault: native FORT withdraw requires sealed output");
         }
 
         emit ShieldedWithdrawn(asset, nf0, nf1, changeCm, amount, auxHash, encryptedNotes);
+        _exit();
         return true;
     }
 }

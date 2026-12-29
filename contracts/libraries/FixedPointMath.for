@@ -88,17 +88,29 @@ library FixedPointMath {
         }
     }
 
-    /// @notice Babylonian integer square root: returns floor(sqrt(y)).
+    /// @notice Fast Babylonian integer square root with bit-halving initial guess:
+    ///         converges in <= 7 iterations for ANY uint256 up to 2^256 - 1. Returns floor(sqrt(y)).
     function sqrt(uint256 y) internal pure returns (uint256 z) {
-        if (y > 3) {
-            z = y;
-            uint256 x = y / 2 + 1;
-            while (x < z) {
-                z = x;
-                x = (y / x + x) / 2;
-            }
-        } else if (y != 0) {
-            z = 1;
+        if (y <= 1) {
+            return y;
+        }
+        uint256 aa = y;
+        uint256 xn = 1;
+        if (aa >= (uint256(1) << 128)) { aa >>= 128; xn <<= 64; }
+        if (aa >= (uint256(1) << 64))  { aa >>= 64;  xn <<= 32; }
+        if (aa >= (uint256(1) << 32))  { aa >>= 32;  xn <<= 16; }
+        if (aa >= (uint256(1) << 16))  { aa >>= 16;  xn <<= 8;  }
+        if (aa >= (uint256(1) << 8))   { aa >>= 8;   xn <<= 4;  }
+        if (aa >= (uint256(1) << 4))   { aa >>= 4;   xn <<= 2;  }
+        if (aa >= (uint256(1) << 2))   { xn <<= 1; }
+        unchecked {
+            xn = (3 * xn) >> 1;
+        }
+        uint256 x = (xn + y / xn) >> 1;
+        z = y;
+        while (x < z) {
+            z = x;
+            x = (y / x + x) >> 1;
         }
     }
 
@@ -126,13 +138,32 @@ library FixedPointMath {
     }
 
     /// @notice Safely adds a signed liquidity delta to uint128 liquidity.
+    ///         Widens `int128` to `int256` before negating so `type(int128).min` (`-2^127`) never overflows.
     function addDelta(uint128 x, int128 y) internal pure returns (uint128) {
         if (y < 0) {
-            uint128 dy = uint128(-y);
+            uint128 dy = uint128(uint256(-int256(y)));
             require(x >= dy, "FPM: liquidity underflow");
             return x - dy;
         } else {
-            return x + uint128(y);
+            return x + uint128(uint256(int256(y)));
         }
+    }
+
+    /// @notice Safely adds `+y` (when `negate == false`) or `-y` (when `negate == true`) to `x`
+    ///         using `int256` widening so negating `type(int128).min` never reverts.
+    function addDeltaSigned(uint128 x, int128 y, bool negate) internal pure returns (uint128) {
+        int256 dy = negate ? -int256(y) : int256(y);
+        if (dy < 0) {
+            uint128 sub = uint128(uint256(-dy));
+            require(x >= sub, "FPM: liquidity underflow");
+            return x - sub;
+        } else {
+            return x + uint128(uint256(dy));
+        }
+    }
+
+    /// @notice Safely returns `|y|` as `uint128` without overflowing at `type(int128).min`.
+    function absInt128(int128 y) internal pure returns (uint128) {
+        return y < 0 ? uint128(uint256(-int256(y))) : uint128(uint256(int256(y)));
     }
 }

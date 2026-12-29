@@ -5,6 +5,12 @@ import "../interfaces/IFRC165.for";
 import "../interfaces/IFortSwapV3.for";
 
 /// @title FortSwapV3Factory — Permissionless FORTCLN1 Factory for Shielded Uniswap V3 Pools
+/// @notice Fee tiers are denominated in hundredths of a basis point (millionths / pips, denominator 1_000_000):
+///         - 100   = 1 bp   (0.01%), tickSpacing = 1
+///         - 500   = 5 bps  (0.05%), tickSpacing = 10
+///         - 3000  = 30 bps (0.30%), tickSpacing = 60
+///         - 10000 = 100 bps (1.00%), tickSpacing = 200
+///         Native FORT pairs MUST use immutable `WFORT` (raw `tag32(0)` is rejected).
 contract FortSwapV3Factory is IFortSwapV3Factory, IFRC165 {
     tag32 public owner;
     tag32 public vault;
@@ -55,7 +61,7 @@ contract FortSwapV3Factory is IFortSwapV3Factory, IFRC165 {
             t0 = tokenB;
             t1 = tokenA;
         }
-        require(t1 != tag32(0), "V3F: zero pair");
+        require(t0 != tag32(0) && t1 != tag32(0), "V3F: USE_WFORT_FOR_NATIVE");
         require(getPool[t0][t1][fee] == tag32(0), "V3F: pool exists");
 
         bytes32 salt = sha3(abi.encode(t0, t1, fee));

@@ -6,14 +6,16 @@ import "../interfaces/IFortSwapVault.for";
 import "../interfaces/IFortSwapV4.for";
 import "./FortSwapMathEngine.for";
 
-/// @title FortSwapV4PoolManager — Shielded Uniswap V4 Singleton PoolManager for Any FRC-20 / FRC-34 Pair
+/// @title FortSwapV4PoolManager — Shielded Uniswap V4 Singleton PoolManager for Any FRC-20 / WFORT / FRC-34 Pair
 /// @notice Full Uniswap V4 architecture on Fortitude:
 ///         1. Singleton state holding ALL concentrated-liquidity pools in one contract (`poolId = sha3(PoolKey)`).
-///         2. Flash Accounting (`unlock` -> `IUnlockCallback.unlockCallback` -> asserts `nonzeroDeltaCount == 0`):
-///            multi-hop swaps, liquidity adds/removes, donations, mints, and burns settle only NET deltas once!
-///         3. Complete 10-point `IHooks` lifecycle with dynamic LP fee override (`DYNAMIC_FEE_FLAG = 0x800000`).
+///         2. Flash Accounting (`unlock` -> `IUnlockCallback.unlockCallback` -> asserts `nonzeroDeltaCount == 0`)
+///            with caller-isolated `deltas[msg.sender][currency]`, per-pool `poolBusy[poolId]` reentrancy guard,
+///            post-hook state reload, and transient single-currency sync cleared before `unlock` exits.
+///         3. Complete 10-point `IHooks` lifecycle with dynamic LP fee override (`DYNAMIC_FEE_FLAG = 0x800000`,
+///            `OVERRIDE_FEE_FLAG = 0x400000`, fee units in millionths / pips strictly `< 1_000_000`).
 ///         4. Native ERC-6909 internal claims (`mintClaim` / `burnClaim`) PLUS `ShieldedAssetVault` integration
-///            for ANY FRC-20, FRC-34 (Escrow & Legacy), and Native Shielded FORT (`tag32(0)`).
+///            for ANY FRC-20, immutable `WFORT` (raw `tag32(0)` rejected), and FRC-34 (`takeToShieldedClaim` / `takeToTokenClaim`).
 contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
     uint256 private constant Q128 = 0x100000000000000000000000000000000;
     int32 private constant MIN_TICK = -887272;
@@ -72,9 +74,12 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
     /// Flash-accounting lock & active session state (cleared to 0 before `unlock` exits for V7 slot refunds).
     uint8 private lockUnlocked;
     uint32 private nonzeroDeltaCount;
-    mapping(tag32 => int256) private deltas;
-    mapping(tag32 => uint128) private syncedBalances;
-    mapping(tag32 => bool) private isSynced;
+    tag32 private activeLocker;
+    tag32 private syncedCurrency;
+    uint128 private syncedBalance;
+    uint8 private hasSynced;
+    mapping(tag32 => mapping(tag32 => int256)) private deltas;
+    mapping(bytes32 => uint8) private poolBusy;
 
     /// Singleton pool storage.
     mapping(bytes32 => PoolState) private pools;
@@ -99,8 +104,12 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
         nonzeroDeltaCount = 0;
     }
 
+    function _requireUnlocked() internal view {
+        require(lockUnlocked == 1, "V4: Locked");
+    }
+
     modifier onlyWhenUnlocked() {
-        require(lockUnlocked == 1, "V4: ManagerLocked");
+        _requireUnlocked();
         _;
     }
 
@@ -117,8 +126,7 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
         view
         returns (uint256 sqrtPriceX96, int32 tick, uint32 protocolFee, uint32 lpFee)
     {
-        PoolState memory p = pools[poolId];
-        return (p.sqrtPriceX96, p.tick, p.protocolFee, p.lpFee);
+        return (pools[poolId].sqrtPriceX96, pools[poolId].tick, pools[poolId].protocolFee, pools[poolId].lpFee);
     }
 
     function getLiquidity(bytes32 poolId) external view returns (uint128) {
@@ -126,38 +134,62 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
     }
 
     function getPoolCurrencies(bytes32 poolId) external view returns (tag32 currency0, tag32 currency1, tag32 hooks) {
-        PoolState memory p = pools[poolId];
-        return (p.currency0, p.currency1, p.hooks);
+        return (pools[poolId].currency0, pools[poolId].currency1, pools[poolId].hooks);
     }
 
     function currencyDelta(tag32 currency) external view returns (int256) {
-        return deltas[currency];
+        return deltas[activeLocker][currency];
     }
 
-    /// @notice Updates the caller's flash-accounting delta for `currency` and tracks `nonzeroDeltaCount`.
-    ///         Positive delta means the caller is OWED `currency` by PoolManager (`take` / `mintClaim`).
-    ///         Negative delta means the caller OWES `currency` to PoolManager (`settle` / `burnClaim`).
-    function _accountDelta(tag32 currency, int256 delta) internal {
+    function currencyDeltaOf(tag32 owner, tag32 currency) external view returns (int256) {
+        return deltas[owner][currency];
+    }
+
+    function _enterPool(bytes32 poolId) internal {
+        require(poolBusy[poolId] == 0, "V4: PoolBusy");
+        poolBusy[poolId] = 1;
+    }
+
+    function _exitPool(bytes32 poolId) internal {
+        poolBusy[poolId] = 0;
+    }
+
+    /// @notice Updates `owner`'s isolated flash-accounting delta for `currency` and tracks `nonzeroDeltaCount`.
+    ///         Positive delta means `owner` is OWED `currency` by PoolManager (`take` / `mintClaim`).
+    ///         Negative delta means `owner` OWES `currency` to PoolManager (`settle` / `burnClaim`).
+    function _accountDelta(tag32 owner, tag32 currency, int256 delta) internal {
         if (delta == 0) {
             return;
         }
-        int256 current = deltas[currency];
+        int256 current = deltas[owner][currency];
         int256 next = current + delta;
         if (current == 0 && next != 0) {
             nonzeroDeltaCount += 1;
         } else if (current != 0 && next == 0) {
             nonzeroDeltaCount -= 1;
         }
-        deltas[currency] = next;
+        deltas[owner][currency] = next;
     }
 
     function _addDeltaU128(uint128 x, int128 y) internal pure returns (uint128) {
-        if (y < 0) {
-            uint128 dy = uint128(-y);
-            require(x >= dy, "V4: liq underflow");
-            return x - dy;
+        return _addDeltaSigned(x, y, false);
+    }
+
+    function _addDeltaSigned(uint128 x, int128 y, bool negate) internal pure returns (uint128) {
+        int256 dy = negate ? -int256(y) : int256(y);
+        if (dy < 0) {
+            uint128 sub = uint128(uint256(-dy));
+            require(x >= sub, "V4: liq underflow");
+            return x - sub;
         }
-        return x + uint128(y);
+        return x + uint128(uint256(dy));
+    }
+
+    function _maxLiqPerTick(int32 spacing) internal pure returns (uint128) {
+        int32 minT = (MIN_TICK / spacing) * spacing;
+        int32 maxT = (MAX_TICK / spacing) * spacing;
+        uint256 numTicks = uint256(int256((maxT - minT) / spacing)) + 1;
+        return uint128(uint256(type(uint128).max) / numTicks);
     }
 
     function _toInt256(uint256 x) internal pure returns (int256) {
@@ -166,6 +198,8 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
     }
 
     /// @notice Initializes a new pool inside the singleton PoolManager and invokes before/afterInitialize hooks.
+    ///         `fee` is denominated in millionths (pips, strictly `< 1_000_000`) unless `DYNAMIC_FEE_FLAG` is set.
+    ///         Native FORT pairs MUST use immutable `WFORT` (raw `tag32(0)` is rejected).
     function initialize(
         tag32 currency0,
         tag32 currency1,
@@ -174,12 +208,13 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
         tag32 hooks,
         uint256 sqrtPriceX96
     ) external returns (bytes32 poolId, int32 tick) {
+        require(currency0 != tag32(0) && currency1 != tag32(0), "V4: USE_WFORT_FOR_NATIVE");
         require(uint256(currency0) < uint256(currency1), "V4: CurrenciesOutOfOrder");
         require(tickSpacing > 0 && tickSpacing <= 32767, "V4: TickSpacing");
         bool isDynamic = (fee & DYNAMIC_FEE_FLAG) != 0;
         uint32 initialLpFee = isDynamic ? 0 : fee;
         if (!isDynamic) {
-            require(fee <= MAX_LP_FEE, "V4: LPFeeTooLarge");
+            require(fee < MAX_LP_FEE, "V4: LPFeeTooLarge");
         }
 
         poolId = computePoolId(currency0, currency1, fee, tickSpacing, hooks);
@@ -194,6 +229,7 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
             }
         }
 
+        require(pools[poolId].sqrtPriceX96 == 0, "V4: init");
         tick = IFortSwapMathEngine(mathEngine).getTickAtSqrtRatio(sqrtPriceX96);
         pools[poolId] = PoolState({
             currency0: currency0,
@@ -220,15 +256,23 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
     }
 
     /// @notice Opens a flash-accounting session, invokes `IUnlockCallback(msg.sender).unlockCallback(data)`,
-    ///         and reverts atomically unless EVERY touched currency delta nets to exact 0 (`nonzeroDeltaCount == 0`).
+    ///         clears transient sync state, and reverts atomically unless EVERY touched delta nets to exact 0.
     function unlock(bytes memory data) external returns (bytes memory result) {
         require(lockUnlocked == 0, "V4: AlreadyUnlocked");
         lockUnlocked = 1;
+        activeLocker = msg.sender;
         nonzeroDeltaCount = 0;
+        hasSynced = 0;
+        syncedCurrency = tag32(0);
+        syncedBalance = 0;
 
         result = IUnlockCallback(msg.sender).unlockCallback(data);
 
         require(nonzeroDeltaCount == 0, "V4: CurrencyNotSettled");
+        hasSynced = 0;
+        syncedCurrency = tag32(0);
+        syncedBalance = 0;
+        activeLocker = tag32(0);
         lockUnlocked = 0;
     }
 
@@ -304,13 +348,14 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
         }
     }
 
-    function _updateTick(bytes32 poolId, int32 tick, int32 curTick, int128 liqDelta, uint256 fg0, uint256 fg1, bool upper)
+    function _updateTick(bytes32 poolId, int32 tick, int32 curTick, int128 liqDelta, uint256 fg0, uint256 fg1, int32 spacing, bool upper)
         internal
         returns (bool flipped)
     {
         TickInfo memory info = poolTicks[poolId][tick];
         uint128 beforeLiq = info.liquidityGross;
         uint128 afterLiq = _addDeltaU128(beforeLiq, liqDelta);
+        require(afterLiq <= _maxLiqPerTick(spacing), "LO");
         flipped = (afterLiq == 0) != (beforeLiq == 0);
         if (beforeLiq == 0) {
             if (tick <= curTick) {
@@ -321,12 +366,19 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
         }
         info.liquidityGross = afterLiq;
         info.liquidityNet = upper ? (info.liquidityNet - liqDelta) : (info.liquidityNet + liqDelta);
-        if (afterLiq == 0) {
-            info.initialized = false;
-            info.feeGrowthOutside0X128 = 0;
-            info.feeGrowthOutside1X128 = 0;
-        }
+        // NOTE (`SWAP-003` / Astra `SWAP-001`): NEVER clear `feeGrowthOutside*` here!
+        // Empty ticks are cleared strictly AFTER `_getFeeGrowthInside` settles the departing position's fees.
         poolTicks[poolId][tick] = info;
+    }
+
+    function _clearTick(bytes32 poolId, int32 tick) internal {
+        poolTicks[poolId][tick] = TickInfo({
+            liquidityGross: 0,
+            liquidityNet: 0,
+            feeGrowthOutside0X128: 0,
+            feeGrowthOutside1X128: 0,
+            initialized: false
+        });
     }
 
     function _getFeeGrowthInside(bytes32 poolId, int32 tickLower, int32 tickUpper, int32 curTick, uint256 fg0, uint256 fg1)
@@ -346,46 +398,52 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
         }
     }
 
-    /// @notice Adds or removes concentrated liquidity inside an unlocked flash-accounting session.
-    ///         Returns caller deltas (`< 0` = caller owes PoolManager; `> 0` = PoolManager owes caller, including earned fees).
-    function modifyLiquidity(
+    function _computePrincipal(
+        int32 curTick,
+        uint256 curSqrt,
+        int32 tickLower,
+        int32 tickUpper,
+        int128 liquidityDelta
+    ) internal view returns (int256 principal0, int256 principal1, bool inRange) {
+        if (liquidityDelta == 0) {
+            return (0, 0, false);
+        }
+        uint256 sqrtLo = IFortSwapMathEngine(mathEngine).getSqrtRatioAtTick(tickLower);
+        uint256 sqrtHi = IFortSwapMathEngine(mathEngine).getSqrtRatioAtTick(tickUpper);
+        bool adding = liquidityDelta > 0;
+        uint128 absLiq = adding ? uint128(uint256(int256(liquidityDelta))) : uint128(uint256(-int256(liquidityDelta)));
+        uint256 a0 = 0;
+        uint256 a1 = 0;
+        if (curTick < tickLower) {
+            a0 = IFortSwapMathEngine(mathEngine).getAmount0Delta(sqrtLo, sqrtHi, absLiq, adding);
+        } else if (curTick < tickUpper) {
+            a0 = IFortSwapMathEngine(mathEngine).getAmount0Delta(curSqrt, sqrtHi, absLiq, adding);
+            a1 = IFortSwapMathEngine(mathEngine).getAmount1Delta(sqrtLo, curSqrt, absLiq, adding);
+            inRange = true;
+        } else {
+            a1 = IFortSwapMathEngine(mathEngine).getAmount1Delta(sqrtLo, sqrtHi, absLiq, adding);
+        }
+        if (adding) {
+            principal0 = -_toInt256(a0);
+            principal1 = -_toInt256(a1);
+        } else {
+            principal0 = _toInt256(a0);
+            principal1 = _toInt256(a1);
+        }
+    }
+
+    function _updatePosFees(
         bytes32 poolId,
+        tag32 owner,
         bytes32 positionSalt,
         int32 tickLower,
         int32 tickUpper,
         int128 liquidityDelta,
-        bytes memory hookData
-    ) external onlyWhenUnlocked returns (int256 delta0, int256 delta1) {
-        PoolState memory p = pools[poolId];
-        require(p.sqrtPriceX96 != 0, "V4: PoolNotInitialized");
-        require(tickLower < tickUpper && tickLower >= MIN_TICK && tickUpper <= MAX_TICK, "V4: ticks");
-        require(tickLower % p.tickSpacing == 0 && tickUpper % p.tickSpacing == 0, "V4: spacing");
-
-        if (p.hooks != tag32(0)) {
-            if (liquidityDelta > 0 && (p.hookFlags & HOOK_BEFORE_ADD_LIQ) != 0) {
-                bytes4 sBA = IHooks(p.hooks).beforeAddLiquidity(msg.sender, poolId, tickLower, tickUpper, liquidityDelta, hookData);
-                require(sBA == IHooks.beforeAddLiquidity.selector, "V4: bad beforeAddLiq");
-            } else if (liquidityDelta < 0 && (p.hookFlags & HOOK_BEFORE_REM_LIQ) != 0) {
-                bytes4 sBR = IHooks(p.hooks).beforeRemoveLiquidity(msg.sender, poolId, tickLower, tickUpper, liquidityDelta, hookData);
-                require(sBR == IHooks.beforeRemoveLiquidity.selector, "V4: bad beforeRemLiq");
-            }
-        }
-
-        if (liquidityDelta != 0) {
-            if (_updateTick(poolId, tickLower, p.tick, liquidityDelta, p.feeGrowthGlobal0X128, p.feeGrowthGlobal1X128, false)) {
-                _flipTick(poolId, tickLower, p.tickSpacing);
-            }
-            if (_updateTick(poolId, tickUpper, p.tick, liquidityDelta, p.feeGrowthGlobal0X128, p.feeGrowthGlobal1X128, true)) {
-                _flipTick(poolId, tickUpper, p.tickSpacing);
-            }
-        }
-
-        (uint256 inside0, uint256 inside1) = _getFeeGrowthInside(poolId, tickLower, tickUpper, p.tick, p.feeGrowthGlobal0X128, p.feeGrowthGlobal1X128);
-        bytes32 posKey = sha3(abi.encode(msg.sender, positionSalt, tickLower, tickUpper));
+        uint256 inside0,
+        uint256 inside1
+    ) internal returns (uint256 fees0, uint256 fees1) {
+        bytes32 posKey = sha3(abi.encode(owner, positionSalt, tickLower, tickUpper));
         PositionInfo memory pos = poolPositions[poolId][posKey];
-
-        uint256 fees0 = 0;
-        uint256 fees1 = 0;
         if (pos.liquidity > 0) {
             uint256 df0;
             uint256 df1;
@@ -396,46 +454,72 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
             fees0 = IFortSwapMathEngine(mathEngine).mulDiv(df0, uint256(pos.liquidity), Q128);
             fees1 = IFortSwapMathEngine(mathEngine).mulDiv(df1, uint256(pos.liquidity), Q128);
         }
-
         pos.liquidity = _addDeltaU128(pos.liquidity, liquidityDelta);
         pos.feeGrowthInside0LastX128 = inside0;
         pos.feeGrowthInside1LastX128 = inside1;
         poolPositions[poolId][posKey] = pos;
+    }
 
-        int256 principal0 = 0;
-        int256 principal1 = 0;
+    /// @notice Adds or removes concentrated liquidity inside an unlocked flash-accounting session.
+    ///         Returns caller deltas (`< 0` = caller owes PoolManager; `> 0` = PoolManager owes caller, including earned fees).
+    function modifyLiquidity(
+        bytes32 poolId,
+        bytes32 positionSalt,
+        int32 tickLower,
+        int32 tickUpper,
+        int128 liquidityDelta,
+        bytes memory hookData
+    ) external onlyWhenUnlocked returns (int256 delta0, int256 delta1) {
+        _enterPool(poolId);
+        require(pools[poolId].sqrtPriceX96 != 0, "V4: PoolNotInitialized");
+        int32 preSpacing = pools[poolId].tickSpacing;
+        require(tickLower < tickUpper && tickLower >= MIN_TICK && tickUpper <= MAX_TICK, "V4: ticks");
+        require(tickLower % preSpacing == 0 && tickUpper % preSpacing == 0, "V4: spacing");
+
+        tag32 preHooks = pools[poolId].hooks;
+        uint16 preFlags = pools[poolId].hookFlags;
+        if (preHooks != tag32(0)) {
+            if (liquidityDelta > 0 && (preFlags & HOOK_BEFORE_ADD_LIQ) != 0) {
+                bytes4 sBA = IHooks(preHooks).beforeAddLiquidity(msg.sender, poolId, tickLower, tickUpper, liquidityDelta, hookData);
+                require(sBA == IHooks.beforeAddLiquidity.selector, "V4: bad beforeAddLiq");
+            } else if (liquidityDelta < 0 && (preFlags & HOOK_BEFORE_REM_LIQ) != 0) {
+                bytes4 sBR = IHooks(preHooks).beforeRemoveLiquidity(msg.sender, poolId, tickLower, tickUpper, liquidityDelta, hookData);
+                require(sBR == IHooks.beforeRemoveLiquidity.selector, "V4: bad beforeRemLiq");
+            }
+        }
+
+        // Load fresh pool state strictly AFTER external before* hook returns (`SWAP-002`).
+        PoolState memory p = pools[poolId];
+
+        bool flippedLower = false;
+        bool flippedUpper = false;
         if (liquidityDelta != 0) {
-            uint256 sqrtLo = IFortSwapMathEngine(mathEngine).getSqrtRatioAtTick(tickLower);
-            uint256 sqrtHi = IFortSwapMathEngine(mathEngine).getSqrtRatioAtTick(tickUpper);
-            bool adding = liquidityDelta > 0;
-            uint128 absLiq = adding ? uint128(liquidityDelta) : uint128(-liquidityDelta);
-            uint256 a0 = 0;
-            uint256 a1 = 0;
-            if (p.tick < tickLower) {
-                a0 = IFortSwapMathEngine(mathEngine).getAmount0Delta(sqrtLo, sqrtHi, absLiq, adding);
-            } else if (p.tick < tickUpper) {
-                a0 = IFortSwapMathEngine(mathEngine).getAmount0Delta(p.sqrtPriceX96, sqrtHi, absLiq, adding);
-                a1 = IFortSwapMathEngine(mathEngine).getAmount1Delta(sqrtLo, p.sqrtPriceX96, absLiq, adding);
-                p.liquidity = _addDeltaU128(p.liquidity, liquidityDelta);
-            } else {
-                a1 = IFortSwapMathEngine(mathEngine).getAmount1Delta(sqrtLo, sqrtHi, absLiq, adding);
-            }
-            // V4 sign convention: negative = caller owes pool; positive = pool owes caller
-            if (adding) {
-                principal0 = -_toInt256(a0);
-                principal1 = -_toInt256(a1);
-            } else {
-                principal0 = _toInt256(a0);
-                principal1 = _toInt256(a1);
-            }
+            flippedLower = _updateTick(poolId, tickLower, p.tick, liquidityDelta, p.feeGrowthGlobal0X128, p.feeGrowthGlobal1X128, p.tickSpacing, false);
+            flippedUpper = _updateTick(poolId, tickUpper, p.tick, liquidityDelta, p.feeGrowthGlobal0X128, p.feeGrowthGlobal1X128, p.tickSpacing, true);
+            if (flippedLower) { _flipTick(poolId, tickLower, p.tickSpacing); }
+            if (flippedUpper) { _flipTick(poolId, tickUpper, p.tickSpacing); }
+        }
+
+        (uint256 inside0, uint256 inside1) = _getFeeGrowthInside(poolId, tickLower, tickUpper, p.tick, p.feeGrowthGlobal0X128, p.feeGrowthGlobal1X128);
+        (uint256 fees0, uint256 fees1) = _updatePosFees(poolId, msg.sender, positionSalt, tickLower, tickUpper, liquidityDelta, inside0, inside1);
+
+        // Clear empty boundary ticks strictly AFTER `_getFeeGrowthInside` and fee computation!
+        if (liquidityDelta < 0) {
+            if (flippedLower) { _clearTick(poolId, tickLower); }
+            if (flippedUpper) { _clearTick(poolId, tickUpper); }
+        }
+
+        (int256 principal0, int256 principal1, bool inRange) = _computePrincipal(p.tick, p.sqrtPriceX96, tickLower, tickUpper, liquidityDelta);
+        if (inRange) {
+            p.liquidity = _addDeltaU128(p.liquidity, liquidityDelta);
         }
 
         delta0 = principal0 + _toInt256(fees0);
         delta1 = principal1 + _toInt256(fees1);
-        pools[poolId] = p;
+        pools[poolId].liquidity = p.liquidity;
 
-        _accountDelta(p.currency0, delta0);
-        _accountDelta(p.currency1, delta1);
+        _accountDelta(msg.sender, p.currency0, delta0);
+        _accountDelta(msg.sender, p.currency1, delta1);
 
         if (p.hooks != tag32(0)) {
             if (liquidityDelta > 0 && (p.hookFlags & HOOK_AFTER_ADD_LIQ) != 0) {
@@ -447,6 +531,7 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
             }
         }
 
+        _exitPool(poolId);
         emit ModifyLiquidity(poolId, msg.sender, tickLower, tickUpper, liquidityDelta, positionSalt);
     }
 
@@ -464,12 +549,15 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
         bytes memory hookData
     ) external onlyWhenUnlocked returns (int256 delta0, int256 delta1) {
         require(amountSpecified != 0, "V4: SwapAmountCannotBeZero");
-        PoolState memory p = pools[poolId];
-        require(p.sqrtPriceX96 != 0, "V4: PoolNotInitialized");
+        _enterPool(poolId);
+        require(pools[poolId].sqrtPriceX96 != 0, "V4: PoolNotInitialized");
 
-        uint32 swapFee = p.lpFee;
-        if (p.hooks != tag32(0) && (p.hookFlags & HOOK_BEFORE_SWAP) != 0) {
-            (bytes4 selBS, uint32 feeOverride) = IHooks(p.hooks).beforeSwap(
+        uint32 swapFee = pools[poolId].lpFee;
+        tag32 preHooksS = pools[poolId].hooks;
+        uint16 preFlagsS = pools[poolId].hookFlags;
+        uint32 preFeeS = pools[poolId].fee;
+        if (preHooksS != tag32(0) && (preFlagsS & HOOK_BEFORE_SWAP) != 0) {
+            (bytes4 selBS, uint32 feeOverride) = IHooks(preHooksS).beforeSwap(
                 msg.sender,
                 poolId,
                 zeroForOne,
@@ -478,13 +566,15 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
                 hookData
             );
             require(selBS == IHooks.beforeSwap.selector, "V4: bad beforeSwap");
-            if ((p.fee & DYNAMIC_FEE_FLAG) != 0 && (feeOverride & OVERRIDE_FEE_FLAG) != 0) {
+            if ((preFeeS & DYNAMIC_FEE_FLAG) != 0 && (feeOverride & OVERRIDE_FEE_FLAG) != 0) {
                 uint32 cleanFee = feeOverride & 0x3fffff;
-                require(cleanFee <= MAX_LP_FEE, "V4: bad dynamic fee");
+                require(cleanFee < MAX_LP_FEE, "V4: bad dynamic fee");
                 swapFee = cleanFee;
             }
         }
 
+        // Load fresh pool state strictly AFTER `beforeSwap` hook returns (`SWAP-002`).
+        PoolState memory p = pools[poolId];
         uint256 curSqrt = p.sqrtPriceX96;
         int32 curTick = p.tick;
         uint128 curLiq = p.liquidity;
@@ -542,7 +632,7 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
                         crossed.feeGrowthOutside1X128 = (zeroForOne ? p.feeGrowthGlobal1X128 : fgGlobal) - crossed.feeGrowthOutside1X128;
                     }
                     poolTicks[poolId][tickNext] = crossed;
-                    curLiq = _addDeltaU128(curLiq, zeroForOne ? -crossed.liquidityNet : crossed.liquidityNet);
+                    curLiq = _addDeltaSigned(curLiq, crossed.liquidityNet, zeroForOne);
                 }
                 curTick = zeroForOne ? tickNext - 1 : tickNext;
             } else if (curSqrt != startSqrt) {
@@ -550,15 +640,14 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
             }
         }
 
-        p.sqrtPriceX96 = curSqrt;
-        p.tick = curTick;
-        p.liquidity = curLiq;
+        pools[poolId].sqrtPriceX96 = curSqrt;
+        pools[poolId].tick = curTick;
+        pools[poolId].liquidity = curLiq;
         if (zeroForOne) {
-            p.feeGrowthGlobal0X128 = fgGlobal;
+            pools[poolId].feeGrowthGlobal0X128 = fgGlobal;
         } else {
-            p.feeGrowthGlobal1X128 = fgGlobal;
+            pools[poolId].feeGrowthGlobal1X128 = fgGlobal;
         }
-        pools[poolId] = p;
 
         // Caller-facing V4 deltas: negative = caller owes pool, positive = pool owes caller
         int256 specifiedDelta = amountSpecified + mathRemaining;
@@ -570,14 +659,15 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
             delta1 = specifiedDelta;
         }
 
-        _accountDelta(p.currency0, delta0);
-        _accountDelta(p.currency1, delta1);
+        _accountDelta(msg.sender, p.currency0, delta0);
+        _accountDelta(msg.sender, p.currency1, delta1);
 
         if (p.hooks != tag32(0) && (p.hookFlags & HOOK_AFTER_SWAP) != 0) {
             bytes4 selAS = IHooks(p.hooks).afterSwap(msg.sender, poolId, zeroForOne, amountSpecified, delta0, delta1, hookData);
             require(selAS == IHooks.afterSwap.selector, "V4: bad afterSwap");
         }
 
+        _exitPool(poolId);
         emit Swap(poolId, msg.sender, delta0, delta1, curSqrt, curLiq, curTick, swapFee);
     }
 
@@ -587,61 +677,69 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
         onlyWhenUnlocked
         returns (int256 delta0, int256 delta1)
     {
-        PoolState memory p = pools[poolId];
-        require(p.sqrtPriceX96 != 0, "V4: PoolNotInitialized");
-        require(p.liquidity > 0, "V4: NoLiquidityToReceiveFees");
+        _enterPool(poolId);
+        require(pools[poolId].sqrtPriceX96 != 0, "V4: PoolNotInitialized");
+        require(pools[poolId].liquidity > 0, "V4: NoLiquidityToReceiveFees");
 
-        if (p.hooks != tag32(0) && (p.hookFlags & HOOK_BEFORE_DONATE) != 0) {
-            bytes4 sBD = IHooks(p.hooks).beforeDonate(msg.sender, poolId, amount0, amount1, hookData);
+        tag32 preHooksD = pools[poolId].hooks;
+        uint16 preFlagsD = pools[poolId].hookFlags;
+        if (preHooksD != tag32(0) && (preFlagsD & HOOK_BEFORE_DONATE) != 0) {
+            bytes4 sBD = IHooks(preHooksD).beforeDonate(msg.sender, poolId, amount0, amount1, hookData);
             require(sBD == IHooks.beforeDonate.selector, "V4: bad beforeDonate");
         }
 
+        uint128 liqD = pools[poolId].liquidity;
+        require(liqD > 0, "V4: NoLiq");
         if (amount0 > 0) {
             unchecked {
-                p.feeGrowthGlobal0X128 += IFortSwapMathEngine(mathEngine).mulDiv(amount0, Q128, uint256(p.liquidity));
+                pools[poolId].feeGrowthGlobal0X128 += IFortSwapMathEngine(mathEngine).mulDiv(amount0, Q128, uint256(liqD));
             }
         }
         if (amount1 > 0) {
             unchecked {
-                p.feeGrowthGlobal1X128 += IFortSwapMathEngine(mathEngine).mulDiv(amount1, Q128, uint256(p.liquidity));
+                pools[poolId].feeGrowthGlobal1X128 += IFortSwapMathEngine(mathEngine).mulDiv(amount1, Q128, uint256(liqD));
             }
         }
-        pools[poolId] = p;
 
         delta0 = -_toInt256(amount0);
         delta1 = -_toInt256(amount1);
-        _accountDelta(p.currency0, delta0);
-        _accountDelta(p.currency1, delta1);
+        _accountDelta(msg.sender, pools[poolId].currency0, delta0);
+        _accountDelta(msg.sender, pools[poolId].currency1, delta1);
 
-        if (p.hooks != tag32(0) && (p.hookFlags & HOOK_AFTER_DONATE) != 0) {
-            bytes4 sAD = IHooks(p.hooks).afterDonate(msg.sender, poolId, amount0, amount1, hookData);
+        tag32 postHooksD = pools[poolId].hooks;
+        if (postHooksD != tag32(0) && (pools[poolId].hookFlags & HOOK_AFTER_DONATE) != 0) {
+            bytes4 sAD = IHooks(postHooksD).afterDonate(msg.sender, poolId, amount0, amount1, hookData);
             require(sAD == IHooks.afterDonate.selector, "V4: bad afterDonate");
         }
+        _exitPool(poolId);
         emit Donate(poolId, msg.sender, amount0, amount1);
     }
 
     /// @notice Snapshots PoolManager's current `ShieldedAssetVault` balance for `currency` prior to transfer + `settle`.
     function sync(tag32 currency) external onlyWhenUnlocked {
-        syncedBalances[currency] = IFortSwapVault(vault).poolBalance(this.address, currency);
-        isSynced[currency] = true;
+        syncedCurrency = currency;
+        syncedBalance = IFortSwapVault(vault).poolBalance(this.address, currency);
+        hasSynced = 1;
     }
 
     /// @notice Credits the caller's flash-accounting delta by the exact Vault credit received since `sync(currency)`.
     function settle(tag32 currency) external onlyWhenUnlocked returns (uint256 paid) {
-        require(isSynced[currency], "V4: CurrencyNotSynced");
+        require(hasSynced == 1 && syncedCurrency == currency, "V4: CurrencyNotSynced");
         uint128 curBal = IFortSwapVault(vault).poolBalance(this.address, currency);
-        uint128 prevBal = syncedBalances[currency];
+        uint128 prevBal = syncedBalance;
         require(curBal >= prevBal, "V4: balance regressed");
         paid = uint256(curBal - prevBal);
-        syncedBalances[currency] = 0;
-        isSynced[currency] = false;
-        _accountDelta(currency, _toInt256(paid));
+        hasSynced = 0;
+        syncedCurrency = tag32(0);
+        syncedBalance = 0;
+        _accountDelta(msg.sender, currency, _toInt256(paid));
     }
 
-    /// @notice Debits the caller's positive flash-accounting delta and disburses directly via `ShieldedAssetVault`.
+    /// @notice Debits the caller's positive flash-accounting delta and disburses directly via `ShieldedAssetVault`
+    ///         (for FRC-20/WFORT or opted-in FRC-34Escrow contracts; FRC-34 user exits use `takeToTokenClaim` / `takeToShieldedClaim`).
     function take(tag32 currency, tag32 to, uint256 amount) external onlyWhenUnlocked {
         require(amount > 0, "V4: zero take");
-        _accountDelta(currency, -_toInt256(amount));
+        _accountDelta(msg.sender, currency, -_toInt256(amount));
         require(IFortSwapVault(vault).poolDisburseDirect(currency, to, uint128(amount)), "V4: take failed");
     }
 
@@ -649,14 +747,23 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
     function takeToShieldedClaim(tag32 currency, bytes32 claimCommitment, uint256 amount) external onlyWhenUnlocked {
         require(amount > 0, "V4: zero take");
         require(claimCommitment != bytes32(0), "V4: zero claim");
-        _accountDelta(currency, -_toInt256(amount));
+        _accountDelta(msg.sender, currency, -_toInt256(amount));
         require(IFortSwapVault(vault).poolEmitShieldedClaim(currency, claimCommitment, uint128(amount)), "V4: takeClaim failed");
+    }
+
+    /// @notice Debits the caller's positive flash-accounting delta and disburses via `poolDisburseToClaim`
+    ///         (token-level FRC-34 `openEscrowClaim` or direct FRC-20 tag32).
+    function takeToTokenClaim(tag32 currency, bytes32 toOrClaim, uint256 amount) external onlyWhenUnlocked {
+        require(amount > 0, "V4: zero take");
+        require(toOrClaim != bytes32(0), "V4: zero claim");
+        _accountDelta(msg.sender, currency, -_toInt256(amount));
+        require(IFortSwapVault(vault).poolDisburseToClaim(currency, toOrClaim, uint128(amount)), "V4: takeTClaim failed");
     }
 
     /// @notice Mints ERC-6909 internal singleton claims instead of withdrawing tokens from PoolManager.
     function mintClaim(tag32 to, tag32 currency, uint256 amount) external onlyWhenUnlocked {
         require(to != tag32(0) && amount > 0, "V4: bad mintClaim");
-        _accountDelta(currency, -_toInt256(amount));
+        _accountDelta(msg.sender, currency, -_toInt256(amount));
         claimBalance[to][currency] += amount;
     }
 
@@ -665,6 +772,6 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
         require(from == msg.sender && amount > 0, "V4: unauthorized burnClaim");
         require(claimBalance[from][currency] >= amount, "V4: insufficient claim");
         claimBalance[from][currency] -= amount;
-        _accountDelta(currency, _toInt256(amount));
+        _accountDelta(msg.sender, currency, _toInt256(amount));
     }
 }

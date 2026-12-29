@@ -169,6 +169,7 @@ contract ScopedPermitFRC20 is IFRC20, IFRC20Push, IFRC2634ScopedPermit, IFRC165 
             );
             require(poseidon2(0x46542607, domainSep, spendSk, permitDigest) == permitNf);
             require(maxAmount == amount + remainingCap);
+            bind(spender);
         }
 
         require(domainSeparator != bytes32(0) && domainSep == domainSeparator, "FRC2634: domain mismatch");

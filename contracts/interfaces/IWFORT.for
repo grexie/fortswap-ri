@@ -19,7 +19,8 @@ import "./IFRC20.for";
 ///             `[1152..1156] ephemeral_tag`  (4 bytes)
 ///             `[1156..1188] mac`            (32 bytes, SHA3-256 note MAC)
 ///             `[1188..1332] ciphertext`     (144 bytes, SHAKE256-CTR encrypted note plaintext)
-///         - Strict solvency invariant: `custody.balances().total == totalSupply` at every state transition.
+///         - Solvency invariant: `custody.balances().reserved == 0 && custody.balances().total >= totalSupply && custody.balances().free >= totalSupply`
+///           at every state transition (tolerant of accidental pre-deploy funding or validator tips).
 interface IWFORT is IFRC20 {
     event Deposit(tag32 indexed depositor, tag32 indexed recipient, uint128 amount);
     event Withdrawal(tag32 indexed owner, uint128 amount, bytes32 indexed noteCommitment);
@@ -37,6 +38,6 @@ interface IWFORT is IFRC20 {
     /// @notice Burns `amount` WFORT from `owner` (using allowance) and emits a sealed native FORT note.
     function withdrawFrom(tag32 owner, uint128 amount, bytes memory sealedEnvelope) external returns (bytes32 noteCommitment);
 
-    /// @notice Returns `(hostCustodyTotal, wfortTotalSupply)` which are strictly equal at all times.
+    /// @notice Returns `(hostCustodyTotal, wfortTotalSupply)` satisfying `custodyBalance >= totalSupply`.
     function backing() external view returns (uint128 custodyBalance, uint128 totalSupply);
 }

@@ -12,17 +12,24 @@ verify commitments against on-chain leaves, and spend/withdraw them without exte
 
 All domain separators are strictly `< KOALABEAR_MODULUS (0x7f000001)`:
 
-- `domainSeparator = Poseidon2Compress(Poseidon2(vaultAddress), Poseidon2(chainId_u64_le))`
+- `domainSeparator = Poseidon2Compress(Poseidon2Compress(Poseidon2(vaultAddress), Poseidon2(chainId_u64_le)), Poseidon2(genesisHash))` (wallets can also query `domainSeparator()` directly via `fort_call`)
 - `ownerPk = Poseidon2Sponge(0x46540101, [spendSk])` (`DOM_SPEND_PK`)
 - `stealth = Poseidon2Sponge(0x46543401, [ownerPk, tweak])` (`DOM_FRC34_OWNER`)
 - `assetHash = Poseidon2HashBytes(assetTag32)` (32-byte raw contract address of the FRC-20 / FRC-34 / WFORT asset)
 - `noteCommitment = Poseidon2Sponge(0x46545301, [domainSeparator, assetHash, stealth, limbs5_pad8(value_u128), blinding])` (`DOM_FS_NOTE`)
 - `noteNullifier = Poseidon2Sponge(0x46545302, [domainSeparator, spendSk, noteCommitment])` (`DOM_FS_NF`)
 - `claimCommitment = Poseidon2Sponge(0x46545306, [domainSeparator, claimSecret, claimNonce])` (`DOM_FS_CLAIM`)
-- `claimNullifier = Poseidon2Sponge(0x46545307, [domainSeparator, claimSecret, claimCommitment])` (`DOM_FS_CLAIM_NF`)
+- `claimNullifier = Poseidon2Sponge(0x46545307, [domainSeparator, claimSecret, fromPoolHash, claimCommitment])` (`DOM_FS_CLAIM_NF`, scoped by `fromPoolHash = Poseidon2HashBytes(fromPool)`)
+- **Bound-funding refund scoping:** Refunds opened by `consumeBoundFunding` (surplus) or `refundExpiredBoundFunding` (expired unconsumed intent) are scoped strictly under `fromPool = tag32(boundFundingKey(target, asset, intentHash))` (emitted as `pool` in `ShieldedClaimOpened`), preventing any cross-asset or cross-intent refund claim poisoning. Query `claimAmount(fromPool, claimCommitment)` and `claimAsset(fromPool, claimCommitment)` before proving `shieldedClaimToNote`.
 
 `auxHash = Poseidon2HashBytes(encryptedNotes)` binds the exact ciphertext payload inside every
 `ShieldedAssetVault` STARK proof.
+
+> **On-Chain Framing & Privacy Note (`SWAP-016`):** `ShieldedAssetVault` binds `auxHash == crypto.poseidon2(encryptedNotes)`
+> inside the STARK proof but does not parse `FSV\x01` ciphertexts on-chain. Wallets MUST validate slot lengths (`1236 * N`),
+> `"FSV\x01"` headers, MAC tags, and reconstructed note commitments during scanning. Because on-chain AMM events disclose
+> trade amounts and asset addresses, privacy-conscious wallets should default to B3 Vault notes with split denominations,
+> rotated `positionSalt`s on V3/V4 LP re-entry, and FIP-103 relayers.
 
 ---
 
