@@ -95,7 +95,7 @@ FortSwap supports **every pair combination** (`FRC-20 / FRC-20`, `FRC-20 / FRC-3
 | `ShieldedAssetVault` | `contracts/core/ShieldedAssetVault.for` | 6 | Unified multi-asset shielded note tree, receiver hook (`onFRC20Received`), & pool settlement hub |
 | `FortSwapV2Pair` | `contracts/v2/FortSwapV2Pair.for` | 3 | Constant-product `x*y=k`, 0.30% fee, UQ112x112 TWAP, flash swaps, `burnTo(to0, to1)`, shielded LP Merkle tree |
 | `FortSwapV2Factory` | `contracts/v2/FortSwapV2Factory.for` | 0 | Permissionless `FORTCLN1` `cloneContract` V2 pair deployer |
-| `FortSwapV2Router` | `contracts/v2/FortSwapV2Router.for` | 0 | Front-run-safe atomic V2 router supporting `onFRC20Received` push deposits **and 104-byte single-tx atomic FRC-2634 swaps**, `addLiquidity`, `removeLiquidity(..., toA, toB)`, and `swapExactTokensToShieldedClaim` |
+| `FortSwapV2Router` | `contracts/v2/FortSwapV2Router.for` | 1 (`depositFRC20WithTagProof`) | Front-run-safe atomic V2 router supporting `onFRC20Received` push deposits **and 104-byte single-tx atomic FRC-2634 swaps**, beneficiary-bound & replay-nullified `depositFRC20WithTagProof`, beneficiary-bound `depositFRC34Escrow`, `addLiquidity`, `removeLiquidity(..., toA, toB)`, and `swapExactTokensToShieldedClaim` |
 | `FortSwapV3Pool` | `contracts/v3/FortSwapV3Pool.for` | 0 | Q64.96 concentrated liquidity, 256-bit tick bitmap, multi-tick crossing, Q128.128 fee growth, TWAP |
 | `FortSwapV3Factory` | `contracts/v3/FortSwapV3Factory.for` | 0 | Permissionless `FORTCLN1` `cloneContract` V3 pool deployer (`100`/`500`/`3000`/`10000` bps) |
 | `FortSwapV3ShieldedPositionManager` | `contracts/v3/FortSwapV3ShieldedPositionManager.for` | 3 | Zero-`caller-tag` unified shielded V3 position mint/burn/collect across all pools |

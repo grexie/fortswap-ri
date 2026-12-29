@@ -2483,17 +2483,22 @@ async fn test_security_escrow_frontrun_scoped_tags_and_v2_router() {
     let _ = eve_sk;
 
     // === SECURITY TEST #3 & #4: Atomic FortSwapV2Router + burnTo(to0, to1) + deadlineMs + slippage ===
-    // Approve Router on TokenA (via alice_tag_a) and TokenB (via alice_tag_b), then deposit via tag proofs!
-    for (tok, owner_tag, amount, seed) in [
-        (token_a, alice_tag_a, 200_000u128, 41u8),
-        (token_b, alice_tag_b, 200_000u128, 42u8),
+    // Approve Router on TokenA (via alice_tag_a) and TokenB (via alice_tag_b), then deposit via
+    // beneficiary-bound, single-use tag proofs (and verify stolen/replayed proofs revert!).
+    let (router_hash_b, _) = k_hash(router_addr.as_bytes());
+    let (alice_router_hash_b, _) = k_hash(&alice_tag_router);
+    for (tok, owner_tag, amount, seed, nonce_byte) in [
+        (token_a, alice_tag_a, 200_000u128, 41u8, 0xA1u8),
+        (token_b, alice_tag_b, 200_000u128, 42u8, 0xB2u8),
     ] {
         let mut pl_a = Vec::from(fip4_selector("approve(tag32,uint256)"));
         pl_a.extend_from_slice(router_addr.as_bytes());
-        pl_a.extend_from_slice(&u256_le(amount));
+        pl_a.extend_from_slice(&u256_le(amount * 2));
         w.call_ok(tok, owner_tag, pl_a).await;
 
         let (ah_b, _) = k_hash(tok.as_bytes());
+        let (dep_nonce, dep_nonce_d) = k_hash(&[nonce_byte; 32]);
+        let dep_nf = d_bytes(&p2_sponge(0x46545201, &[alice_sk, dep_nonce_d]));
         let r_proof = prove_circuit(
             circuit_by_name(&router_c, "depositFRC20WithTagProof"),
             router_addr,
@@ -2505,21 +2510,45 @@ async fn test_security_escrow_frontrun_scoped_tags_and_v2_router() {
                 ("assetHash", ah_b),
                 ("tokenOwnerTag", owner_tag),
                 ("zeroSalt", [0u8; 32]),
+                ("routerHash", router_hash_b),
+                ("beneficiaryHash", alice_router_hash_b),
+                ("depositNonce", dep_nonce),
+                ("depositNf", dep_nf),
             ]),
             &HashMap::from([("amount", amount)]),
             &HashMap::new(),
             seed,
         );
         let mut pl_dep = Vec::from(fip4_selector(
-            "depositFRC20WithTagProof(tag32,bytes32,bytes32,bytes32,uint128,bytes)",
+            "depositFRC20WithTagProof(tag32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,uint128,bytes)",
         ));
         pl_dep.extend_from_slice(tok.as_bytes());
         pl_dep.extend_from_slice(&ah_b);
         pl_dep.extend_from_slice(&owner_tag);
         pl_dep.extend_from_slice(&[0u8; 32]);
+        pl_dep.extend_from_slice(&router_hash_b);
+        pl_dep.extend_from_slice(&alice_router_hash_b);
+        pl_dep.extend_from_slice(&dep_nonce);
+        pl_dep.extend_from_slice(&dep_nf);
         pl_dep.extend_from_slice(&amount.to_le_bytes());
         push_l2_proof(&mut pl_dep, &r_proof);
-        assert_eq!(w.call_ok(router_addr, alice_tag_router, pl_dep).await, vec![1u8]);
+
+        // Negative security check: outsider (Bob) copying Alice's proof MUST revert (`beneficiary mismatch`)!
+        let steal_res = w.call(router_addr, bob_tag_b, pl_dep.clone()).await;
+        assert!(
+            !matches!(steal_res.status, VmStatus::Success(_)),
+            "copied tag-proof deposit under another caller MUST revert"
+        );
+
+        // Legitimate Alice deposit succeeds!
+        assert_eq!(w.call_ok(router_addr, alice_tag_router, pl_dep.clone()).await, vec![1u8]);
+
+        // Replay of the exact same proof even while allowance remains MUST revert (`proof already spent`)!
+        let replay_res = w.call(router_addr, alice_tag_router, pl_dep).await;
+        assert!(
+            !matches!(replay_res.status, VmStatus::Success(_)),
+            "replayed tag-proof deposit MUST revert"
+        );
     }
 
     // Expired deadlineMs MUST revert!

@@ -11,10 +11,9 @@ import "../interfaces/IFortSwapV2.for";
 ///         `amountAMin` / `amountBMin`) and millisecond deadlines (`deadlineMs`, matching Fortitude's
 ///         `block.timestamp` in ms), supports distinct per-token recipients (`to0`, `to1`) on
 ///         liquidity removal, and holds per-user backed credit balances funded via:
-///         - `onFRC20Received` (single-tx push from `IFRC20Push` tokens — zero allowance),
-///         - `depositFRC20WithTagProof` (ZK scoped-tag proof for any unmodified FRC-20 token),
-///         - `depositFRC34Escrow` (depositor-bound FRC-34 escrow receipt), or
-///         - `depositNativeFort` (FIP-115 Mode A native FORT).
+///         - `onFRC20Received` (single-tx push from `IFRC20Push` or `IFRC2634ScopedPermit` tokens — zero allowance),
+///         - `depositFRC20WithTagProof` (beneficiary-bound, single-use ZK scoped-tag proof for any unmodified FRC-20 token), or
+///         - `depositFRC34Escrow` (beneficiary-bound FRC-34 escrow receipt bound to `(router, msg.sender, depositNonce)`).
 contract FortSwapV2Router is IFRC20Receiver, IFRC165 {
     bytes4 private constant FRC20_RECEIVER_OK = bytes4(0x150b7a02);
 
@@ -25,6 +24,8 @@ contract FortSwapV2Router is IFRC20Receiver, IFRC165 {
     mapping(tag32 => mapping(tag32 => uint128)) public userCredit;
     /// Backed per-user LP share custody in router (eliminates scoped-tag mismatch on `removeLiquidity`).
     mapping(tag32 => mapping(tag32 => uint256)) public userLpCredit;
+    /// Replay protection for single-use `depositFRC20WithTagProof` proofs.
+    mapping(bytes32 => bool) public usedTagProofNullifier;
     mapping(tag32 => uint256) private trackedRouterFrc20;
 
     event CreditDeposited(tag32 indexed user, tag32 indexed asset, uint128 amount);
@@ -108,29 +109,42 @@ contract FortSwapV2Router is IFRC20Receiver, IFRC165 {
         return FRC20_RECEIVER_OK;
     }
 
-    /// @notice ZK-proven deposit of ANY unmodified FRC-20 token across distinct per-contract scoped tags.
-    ///         User first calls `IFRC20(asset).approve(router, amount)` on the token, then proves ownership
-    ///         of `tokenOwnerTag` (`DOM_TAG_CTX = 0x46540106`, `DOM_CALLER_TAG = 0x46540107`) to credit
-    ///         `userCredit[msg.sender][asset]`.
+    /// @notice Beneficiary-bound, single-use ZK-proven deposit of ANY unmodified FRC-20 token
+    ///         across distinct per-contract scoped tags.
+    ///         User calls `IFRC20(asset).approve(router, amount)` on the token, then proves ownership
+    ///         of `tokenOwnerTag` bound strictly to `(this.address, msg.sender, depositNonce, amount)`
+    ///         with single-use replay nullifier `depositNf = poseidon2(0x46545201, spendSk, depositNonce)`.
     shielded external function depositFRC20WithTagProof(
         private bytes32 spendSk,
         tag32 asset,
         bytes32 assetHash,
         bytes32 tokenOwnerTag,
         bytes32 zeroSalt,
+        bytes32 routerHash,
+        bytes32 beneficiaryHash,
+        bytes32 depositNonce,
+        bytes32 depositNf,
         uint128 amount,
         bytes memory zkProof
     ) returns (bool) {
         circuit {
             bytes32 tagCtx = poseidon2(0x46540106, assetHash, zeroSalt);
             require(poseidon2(0x46540107, spendSk, tagCtx) == tokenOwnerTag);
+            require(poseidon2(0x46545201, spendSk, depositNonce) == depositNf);
+            bind(routerHash);
+            bind(beneficiaryHash);
             bind(amount);
         }
 
         require(asset != tag32(0), "V2Router: zero asset");
         require(assetHash == crypto.poseidon2(asset), "V2Router: assetHash mismatch");
         require(zeroSalt == bytes32(0), "V2Router: non-zero salt");
+        require(routerHash == crypto.poseidon2(this.address), "V2Router: routerHash mismatch");
+        require(beneficiaryHash == crypto.poseidon2(msg.sender), "V2Router: beneficiary mismatch");
+        require(depositNonce != bytes32(0) && depositNf != bytes32(0), "V2Router: zero nonce");
+        require(!usedTagProofNullifier[depositNf], "V2Router: proof already spent");
         require(amount > 0, "V2Router: zero amount");
+        usedTagProofNullifier[depositNf] = true;
 
         uint256 beforeBal = IFRC20(asset).balanceOf(this.address);
         require(IFRC20(asset).transferFrom(tag32(tokenOwnerTag), this.address, uint256(amount)), "V2Router: transferFrom failed");
@@ -146,11 +160,15 @@ contract FortSwapV2Router is IFRC20Receiver, IFRC165 {
         return true;
     }
 
-    /// @notice Depositor-bound FRC-34Escrow credit into `userCredit[msg.sender][asset]`.
+    /// @notice Beneficiary-bound FRC-34Escrow credit into `userCredit[msg.sender][asset]`.
+    ///         Derives `userBoundNonce = poseidon2Compress(poseidon2(msg.sender), depositNonce)`
+    ///         so the underlying Vault `depositCommitment` binds BOTH the router AND the user's
+    ///         router tag (`msg.sender`), preventing front-running by any third party.
     function depositFRC34Escrow(tag32 asset, uint128 amount, bytes32 depositNonce) external returns (bool) {
-        require(asset != tag32(0) && amount > 0, "V2Router: invalid escrow deposit");
+        require(asset != tag32(0) && amount > 0 && depositNonce != bytes32(0), "V2Router: invalid escrow deposit");
+        bytes32 userBoundNonce = crypto.poseidon2Compress(crypto.poseidon2(msg.sender), depositNonce);
         require(
-            IFortSwapVault(vault).depositDirectToPoolFRC34Escrow(this.address, asset, amount, depositNonce),
+            IFortSwapVault(vault).depositDirectToPoolFRC34Escrow(this.address, asset, amount, userBoundNonce),
             "V2Router: vault escrow deposit failed"
         );
         userCredit[msg.sender][asset] += amount;
