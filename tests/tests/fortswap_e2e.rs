@@ -10,10 +10,11 @@ use forc::{
     compile_for_with_imports, CompileOutput, StorageTarget,
 };
 use fort_crypto::{
-    compile_l2_program, fip4_selector, hash_bytes_to_koala_bytes32, koala_digest_to_bytes32,
-    koala_empty_subtree_hashes, koala_merkle_hash_bytes32_strict, sha3_256, Address,
-    Fip114L2Witness, DOM_FRC34_ENTRY, DOM_FRC34_MAP, DOM_FRC34_MINT_NF, DOM_FRC34_NF,
-    DOM_FRC34_OWNER, DOM_SPEND_PK, INIT_SELECTOR, KOALA_TREE_DEPTH,
+    compile_l2_program, compute_value_commitment, fip4_selector, hash_bytes_to_koala_bytes32,
+    koala_digest_to_bytes32, koala_empty_subtree_hashes, koala_merkle_hash_bytes32_strict,
+    sha3_256, Address, EncryptedNote, Fip114L2Witness, ShieldedNote, ShieldedWallet,
+    DOM_FRC34_ENTRY, DOM_FRC34_MAP, DOM_FRC34_MINT_NF, DOM_FRC34_NF, DOM_FRC34_OWNER,
+    DOM_SPEND_PK, INIT_SELECTOR, KOALA_TREE_DEPTH, NATIVE_FORT_ASSET_ID,
 };
 use fort_state::{
     AccessScope, Account, MemoryStateProvider, StateProvider, StateSnapshot, StateWriteBatch,
@@ -380,6 +381,16 @@ impl World {
     }
 
     async fn call(&mut self, addr: Address, caller: [u8; 32], payload: Vec<u8>) -> VmExecutionResult {
+        self.call_with_value(addr, caller, payload, None).await
+    }
+
+    async fn call_with_value(
+        &mut self,
+        addr: Address,
+        caller: [u8; 32],
+        payload: Vec<u8>,
+        disclosed_value: Option<u128>,
+    ) -> VmExecutionResult {
         self.height += 1;
         self.ts_ms += 1_000;
         let acct = self
@@ -389,14 +400,18 @@ impl World {
             .unwrap_or_else(|| panic!("contract not deployed at {addr:?}"));
         let code_hash = acct.code_hash.expect("no code_hash");
         let comp = self.provider.get_code(&code_hash).unwrap().expect("no code");
+        let att_cm = match disclosed_value {
+            Some(v) => compute_value_commitment(v, &[0x29u8; 32]),
+            None => [0u8; 32],
+        };
         let ctx = ChainCallContext {
             block_height: self.height,
             block_timestamp: self.ts_ms,
             tx_hash: sha3_256(&self.height.to_le_bytes()),
             caller_tag: caller,
             contract_address: addr,
-            attached_value_commitment: [0u8; 32],
-            disclosed_value: None,
+            attached_value_commitment: att_cm,
+            disclosed_value,
             has_mode_b_deposit: false,
         };
         let res = self
@@ -419,6 +434,23 @@ impl World {
             }
         }
         res
+    }
+
+    async fn call_ok_with_value(
+        &mut self,
+        addr: Address,
+        caller: [u8; 32],
+        payload: Vec<u8>,
+        disclosed_value: u128,
+    ) -> (Vec<u8>, VmExecutionResult) {
+        let res = self
+            .call_with_value(addr, caller, payload, Some(disclosed_value))
+            .await;
+        let out = match &res.status {
+            VmStatus::Success(o) => o.clone(),
+            other => panic!("expected Success with value on {addr:?}, got {other:?}"),
+        };
+        (out, res)
     }
 
     async fn call_ok(&mut self, addr: Address, caller: [u8; 32], payload: Vec<u8>) -> Vec<u8> {
@@ -2368,6 +2400,7 @@ async fn test_security_escrow_frontrun_scoped_tags_and_v2_router() {
     let mut init_r = Vec::new();
     init_r.extend_from_slice(factory_addr.as_bytes());
     init_r.extend_from_slice(vault_addr.as_bytes());
+    init_r.extend_from_slice(Address([0xFE; 32]).as_bytes());
     w.deploy(router_addr, &router_c, alice_tag_router, init_r).await;
 
     // === SECURITY TEST #2: FRC-34 escrow front-running MUST BE IMPOSSIBLE ===
@@ -2724,6 +2757,7 @@ async fn test_7_frc2634_scoped_permit_atomic_vault_and_v2_router_swap() {
     let mut init_r = Vec::new();
     init_r.extend_from_slice(factory_addr.as_bytes());
     init_r.extend_from_slice(vault_addr.as_bytes());
+    init_r.extend_from_slice(Address([0xFE; 32]).as_bytes());
     w.deploy(router_addr, &router_c, alice_tag_router, init_r).await;
 
     // Create pair
@@ -2980,4 +3014,673 @@ async fn test_7_frc2634_scoped_permit_atomic_vault_and_v2_router_swap() {
     );
     let exp_res = w.call(token_a, alice_tag_a, pl_exp).await;
     assert!(!matches!(exp_res.status, VmStatus::Success(_)), "expired permit MUST revert");
+}
+
+fn encode_fip115_sealed_envelope_1332(note: &ShieldedNote, enc: &EncryptedNote) -> Vec<u8> {
+    let mut env = Vec::with_capacity(1332);
+    env.extend_from_slice(&note.stealth_pk_hash);
+    env.extend_from_slice(&note.blinding);
+    env.extend_from_slice(&enc.kem_ciphertext);
+    env.extend_from_slice(&enc.ephemeral_tag);
+    env.extend_from_slice(&enc.mac);
+    env.extend_from_slice(&enc.ciphertext);
+    assert_eq!(env.len(), 1332);
+    env
+}
+
+/// B4 + B6 End-to-End Test:
+/// - TestShieldedFRC34Token `shieldedFaucet` (fixed-amount mint with zero minter key)
+/// - `FortSwapV2Router.depositCommitmentFor(user, nonce)` matching `depositFRC34Escrow`
+/// - Shorter FRC-34 router exits without Vault notes:
+///   `swapExactTokensToTokenClaim`, `withdrawCreditToClaim`, `removeLiquidityToClaims`,
+///   and atomic `onFRC20Received` mode 1 claim swap (`105 B` payload)
+/// - Redeeming every token claim directly via `shieldedClaimFromEscrow`
+/// - Direct disbursement of FRC-34 to a non-opted-in wallet tag MUST revert!
+#[tokio::test]
+async fn test_8_b4_faucet_and_b6_shorter_frc34_token_claim_exits() {
+    let faucet34_c = compile_contract("contracts/tokens/TestShieldedFRC34Token.for");
+    let frc20_c = compile_contract("contracts/tokens/ScopedPermitFRC20.for");
+    let vault_c = compile_contract("contracts/core/ShieldedAssetVault.for");
+    let pair_c = compile_contract("contracts/v2/FortSwapV2Pair.for");
+    let factory_c = compile_contract("contracts/v2/FortSwapV2Factory.for");
+    let router_c = compile_contract("contracts/v2/FortSwapV2Router.for");
+
+    let mut w = World::new();
+    let genesis_hash = sha3_256(b"b6-test-genesis");
+    let minter_sk = d_hash(b"b6-minter");
+    let minter_comm = p2_sponge(DOM_SPEND_PK, &[minter_sk]);
+    let alice_sk_raw = sha3_256(b"b6-alice-sk");
+    let alice_sk = bytes32_to_koala_hashed(&alice_sk_raw);
+    let alice_pk = p2_sponge(DOM_SPEND_PK, &[alice_sk]);
+
+    let sgold = Address([0x91; 32]);
+    let seur = Address([0x92; 32]);
+    let tusd = Address([0x93; 32]);
+    let vault_addr = Address([0x94; 32]);
+    let pair_impl = Address([0x95; 32]);
+    let factory_addr = Address([0x96; 32]);
+    let router_addr = Address([0x97; 32]);
+    let wfort_dummy = Address([0x98; 32]);
+
+    let alice_tag_router = scoped_tag(&alice_sk_raw, router_addr);
+    let alice_tag_tusd = scoped_tag(&alice_sk_raw, tusd);
+
+    // Deploy two TestShieldedFRC34Token contracts (sGOLD, sEUR) with fixed faucetAmount = 100_000
+    let faucet_amt: u128 = 100_000;
+    for (addr, name, sym) in [
+        (sgold, b"Shielded Gold".as_slice(), b"sGOLD".as_slice()),
+        (seur, b"Shielded Euro".as_slice(), b"sEUR".as_slice()),
+    ] {
+        let mut init = Vec::new();
+        push_fip4_bytes(&mut init, name);
+        push_fip4_bytes(&mut init, sym);
+        init.push(8);
+        push_fip4_bytes(&mut init, b"https://fortitude.grexie.com/tok.png");
+        init.extend_from_slice(&d_bytes(&minter_comm));
+        init.extend_from_slice(&10_000_000u128.to_le_bytes());
+        init.extend_from_slice(&faucet_amt.to_le_bytes());
+        init.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
+        w.deploy(addr, &faucet34_c, [0x44; 32], init).await;
+    }
+
+    // Deploy tUSD (ScopedPermitFRC20) for mixed FRC-20 -> FRC-34 atomic 105-byte claim swap test
+    {
+        let mut init = Vec::new();
+        push_fip4_bytes(&mut init, b"Test USD");
+        push_fip4_bytes(&mut init, b"tUSD");
+        init.push(18);
+        push_fip4_bytes(&mut init, b"");
+        init.extend_from_slice(&u256_le(1_000_000));
+        init.extend_from_slice(&alice_tag_tusd);
+        init.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
+        init.extend_from_slice(&genesis_hash);
+        w.deploy(tusd, &frc20_c, alice_tag_tusd, init).await;
+    }
+
+    let mut init_v = Vec::new();
+    init_v.extend_from_slice(&[0u8; 32]);
+    init_v.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
+    w.deploy(vault_addr, &vault_c, [0x45; 32], init_v).await;
+    w.deploy(pair_impl, &pair_c, [0x46; 32], Vec::new()).await;
+
+    let mut init_f = Vec::new();
+    init_f.extend_from_slice(&alice_tag_router);
+    init_f.extend_from_slice(vault_addr.as_bytes());
+    init_f.extend_from_slice(pair_impl.as_bytes());
+    init_f.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
+    w.deploy(factory_addr, &factory_c, alice_tag_router, init_f).await;
+
+    let mut init_r = Vec::new();
+    init_r.extend_from_slice(factory_addr.as_bytes());
+    init_r.extend_from_slice(vault_addr.as_bytes());
+    init_r.extend_from_slice(wfort_dummy.as_bytes());
+    w.deploy(router_addr, &router_c, alice_tag_router, init_r).await;
+
+    // 1. Mint sGOLD & sEUR via open `shieldedFaucet` (NO minter key!)
+    let mut tree_g = ClientShieldedTree::new();
+    let mut tree_e = ClientShieldedTree::new();
+    let mut faucet_mint = |tok: Address, tree: &mut ClientShieldedTree, tag: &[u8]| {
+        let (ds_b, ds_k) = compute_domain_sep(tok, TEST_CHAIN_ID);
+        let f_nonce = d_hash(tag);
+        let mint_nf = p2_sponge(DOM_FRC34_MINT_NF, &[ds_k, f_nonce]);
+        let m0 = d_hash(b"m0");
+        let s0 = d_hash(b"s0");
+        let tw0 = d_hash(tag);
+        let bl0 = d_hash(b"bl0");
+        let st0 = p2_sponge(DOM_FRC34_OWNER, &[alice_pk, tw0]);
+        let mt0 = p2_sponge(DOM_FRC34_MAP, &[ds_k, m0, s0]);
+        let cm0 = d_bytes(&p2_sponge(DOM_FRC34_ENTRY, &[mt0, st0, limbs5_pad8(u128_to_limbs5(faucet_amt)), bl0]));
+        let bl1 = d_hash(b"bl1");
+        let st1 = d_hash(b"st1");
+        let mt1 = p2_sponge(DOM_FRC34_MAP, &[ds_k, m0, s0]);
+        let cm1 = d_bytes(&p2_sponge(DOM_FRC34_ENTRY, &[mt1, st1, limbs5_pad8(u128_to_limbs5(0)), bl1]));
+        let enc = b"faucet-note".to_vec();
+        let (aux, _) = k_hash(&enc);
+        let proof = prove_circuit(
+            circuit_by_name(&faucet34_c, "shieldedFaucet"),
+            tok,
+            &HashMap::from([
+                ("faucetNonce", f_nonce),
+                ("outMap0", m0), ("outSlot0", s0), ("outStealth0", st0), ("outBlind0", bl0),
+                ("outMap1", m0), ("outSlot1", s0), ("outStealth1", st1), ("outBlind1", bl1),
+            ]),
+            &HashMap::from([("valOut0", faucet_amt), ("valOut1", 0)]),
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::from([
+                ("domainSep", ds_b), ("mintNf", d_bytes(&mint_nf)),
+                ("outCm0", cm0), ("outCm1", cm1), ("auxHash", aux),
+            ]),
+            &HashMap::from([("amount", faucet_amt)]),
+            &HashMap::new(),
+            81,
+        );
+        let mut pl = Vec::from(fip4_selector("shieldedFaucet(bytes32,uint128,bytes32,bytes32,bytes32,bytes32,bytes,bytes)"));
+        pl.extend_from_slice(&ds_b);
+        pl.extend_from_slice(&faucet_amt.to_le_bytes());
+        pl.extend_from_slice(&d_bytes(&mint_nf));
+        pl.extend_from_slice(&cm0);
+        pl.extend_from_slice(&cm1);
+        pl.extend_from_slice(&aux);
+        push_fip4_bytes(&mut pl, &enc);
+        push_l2_proof(&mut pl, &proof);
+        let idx = tree.insert(cm0);
+        tree.insert(cm1);
+        (pl, idx, tw0, m0, s0, bl0, cm0)
+    };
+
+    let (pl_fg, g_idx, g_tw, g_m, g_s, g_bl, g_cm) = faucet_mint(sgold, &mut tree_g, b"fg-1");
+    assert_eq!(w.call_ok(sgold, [0x51; 32], pl_fg).await, vec![1u8]);
+    let (pl_fe, e_idx, e_tw, e_m, e_s, e_bl, e_cm) = faucet_mint(seur, &mut tree_e, b"fe-1");
+    assert_eq!(w.call_ok(seur, [0x52; 32], pl_fe).await, vec![1u8]);
+
+    // 2. Deposit sGOLD (80_000) & sEUR (80_000) using router.depositCommitmentFor(alice_tag_router, nonce)!
+    for (tok, tree, idx, tw, m, s, bl, cm, nonce_tag, seed) in [
+        (sgold, &mut tree_g, g_idx, g_tw, g_m, g_s, g_bl, g_cm, b"dep-g".as_slice(), 82u8),
+        (seur, &mut tree_e, e_idx, e_tw, e_m, e_s, e_bl, e_cm, b"dep-e".as_slice(), 83u8),
+    ] {
+        let dep_nonce = d_bytes(&d_hash(nonce_tag));
+        let mut pl_dc = Vec::from(fip4_selector("depositCommitmentFor(tag32,bytes32)"));
+        pl_dc.extend_from_slice(&alice_tag_router);
+        pl_dc.extend_from_slice(&dep_nonce);
+        let dep_commit: [u8; 32] = w.call_ok(router_addr, [0u8; 32], pl_dc).await.try_into().unwrap();
+
+        let (ds_b, ds_k) = compute_domain_sep(tok, TEST_CHAIN_ID);
+        let (target_h, _) = k_hash(vault_addr.as_bytes());
+        let anchor = tree.root();
+        let path0 = tree.path(idx);
+        let nf0 = d_bytes(&p2_sponge(DOM_FRC34_NF, &[ds_k, alice_sk, bytes32_to_koala_strict(&cm).unwrap()]));
+        let d_tw1 = d_hash(b"d-tw1");
+        let d_bl1 = d_hash(b"d-bl1");
+        let d_st1 = p2_sponge(DOM_FRC34_OWNER, &[alice_pk, d_tw1]);
+        let d_mt1 = p2_sponge(DOM_FRC34_MAP, &[ds_k, m, s]);
+        let d_cm1 = p2_sponge(DOM_FRC34_ENTRY, &[d_mt1, d_st1, limbs5_pad8(u128_to_limbs5(0)), d_bl1]);
+        let nf1 = d_bytes(&p2_sponge(DOM_FRC34_NF, &[ds_k, alice_sk, d_cm1]));
+        let ch_tw = d_hash(b"ch-tw");
+        let ch_bl = d_hash(b"ch-bl");
+        let ch_st = p2_sponge(DOM_FRC34_OWNER, &[alice_pk, ch_tw]);
+        let ch_mt = p2_sponge(DOM_FRC34_MAP, &[ds_k, m, s]);
+        let ch_cm = d_bytes(&p2_sponge(DOM_FRC34_ENTRY, &[ch_mt, ch_st, limbs5_pad8(u128_to_limbs5(20_000)), ch_bl]));
+        let enc = b"chg".to_vec();
+        let (aux, _) = k_hash(&enc);
+
+        let proof = prove_circuit(
+            circuit_by_name(&faucet34_c, "shieldedDepositToEscrow"),
+            tok,
+            &HashMap::from([
+                ("spendSk", alice_sk),
+                ("tweak0", tw), ("map0", m), ("slot0", s), ("blind0", bl),
+                ("tweak1", d_tw1), ("map1", m), ("slot1", s), ("blind1", d_bl1),
+                ("changeMap", m), ("changeSlot", s), ("changeStealth", ch_st), ("changeBlind", ch_bl),
+            ]),
+            &HashMap::from([("valIn0", faucet_amt), ("valIn1", 0), ("valChange", 20_000)]),
+            &HashMap::from([("active1", false)]),
+            &HashMap::from([("path0", path0), ("path1", tree.dummy_path())]),
+            &HashMap::from([
+                ("targetHash", target_h), ("depositCommitment", dep_commit),
+                ("domainSep", ds_b), ("anchorRoot", anchor),
+                ("nf0", nf0), ("nf1", nf1), ("changeCm", ch_cm), ("auxHash", aux),
+            ]),
+            &HashMap::from([("escrowAmount", 80_000)]),
+            &HashMap::new(),
+            seed,
+        );
+        let mut pl = Vec::from(fip4_selector("shieldedDepositToEscrow(tag32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,uint128,bytes32,bytes,bytes)"));
+        pl.extend_from_slice(vault_addr.as_bytes());
+        pl.extend_from_slice(&target_h);
+        pl.extend_from_slice(&dep_commit);
+        pl.extend_from_slice(&ds_b);
+        pl.extend_from_slice(&anchor);
+        pl.extend_from_slice(&nf0);
+        pl.extend_from_slice(&nf1);
+        pl.extend_from_slice(&ch_cm);
+        pl.extend_from_slice(&80_000u128.to_le_bytes());
+        pl.extend_from_slice(&aux);
+        push_fip4_bytes(&mut pl, &enc);
+        push_l2_proof(&mut pl, &proof);
+        assert_eq!(w.call_ok(tok, [0x53; 32], pl).await, vec![1u8]);
+        tree.insert(ch_cm);
+
+        // Credit router via depositFRC34Escrow
+        let mut pl_r = Vec::from(fip4_selector("depositFRC34Escrow(tag32,uint128,bytes32)"));
+        pl_r.extend_from_slice(tok.as_bytes());
+        pl_r.extend_from_slice(&80_000u128.to_le_bytes());
+        pl_r.extend_from_slice(&dep_nonce);
+        assert_eq!(w.call_ok(router_addr, alice_tag_router, pl_r).await, vec![1u8]);
+    }
+
+    // 3. Direct disbursement of FRC-34 credit to a bare wallet tag MUST REVERT!
+    {
+        let mut pl_bad = Vec::from(fip4_selector("withdrawCredit(tag32,uint128,tag32)"));
+        pl_bad.extend_from_slice(sgold.as_bytes());
+        pl_bad.extend_from_slice(&1_000u128.to_le_bytes());
+        pl_bad.extend_from_slice(&alice_tag_router);
+        let bad_res = w.call(router_addr, alice_tag_router, pl_bad).await;
+        assert!(!matches!(bad_res.status, VmStatus::Success(_)), "direct FRC-34 disburse to wallet tag MUST revert");
+    }
+
+    // 4. Add liquidity (50_000 sGOLD / 50_000 sEUR) to router LP custody
+    let deadline = w.ts_ms + 300_000;
+    let mut pl_add = Vec::from(fip4_selector("addLiquidity(tag32,tag32,uint256,uint256,uint256,uint256,tag32,u64)"));
+    pl_add.extend_from_slice(sgold.as_bytes());
+    pl_add.extend_from_slice(seur.as_bytes());
+    pl_add.extend_from_slice(&u256_le(50_000));
+    pl_add.extend_from_slice(&u256_le(50_000));
+    pl_add.extend_from_slice(&u256_le(50_000));
+    pl_add.extend_from_slice(&u256_le(50_000));
+    pl_add.extend_from_slice(router_addr.as_bytes());
+    pl_add.extend_from_slice(&deadline.to_le_bytes());
+    let add_out = w.call_ok(router_addr, alice_tag_router, pl_add).await;
+    let lp_minted = read_u256_u128(&add_out[64..96]);
+    assert!(lp_minted > 0);
+
+    // Helper: compute token-level claim commitment & redeem via shieldedClaimFromEscrow
+    let (ds_g_b, ds_g_k) = compute_domain_sep(sgold, TEST_CHAIN_ID);
+    let (ds_e_b, ds_e_k) = compute_domain_sep(seur, TEST_CHAIN_ID);
+    let claim_sec = d_hash(b"b6-claim-secret");
+
+    // 5. Swap 10_000 sGOLD -> sEUR token claim (`swapExactTokensToTokenClaim`), ZERO vault notes touched!
+    let swap_nonce = d_hash(b"b6-swap-nonce");
+    let swap_claim = d_bytes(&p2_sponge(DOM_FS_CLAIM, &[ds_e_k, claim_sec, swap_nonce]));
+    let mut pl_sw = Vec::from(fip4_selector("swapExactTokensToTokenClaim(uint256,uint256,tag32,tag32,bytes32,u64)"));
+    pl_sw.extend_from_slice(&u256_le(10_000));
+    pl_sw.extend_from_slice(&u256_le(8_000));
+    pl_sw.extend_from_slice(sgold.as_bytes());
+    pl_sw.extend_from_slice(seur.as_bytes());
+    pl_sw.extend_from_slice(&swap_claim);
+    pl_sw.extend_from_slice(&deadline.to_le_bytes());
+    let sw_out = read_u256_u128(&w.call_ok(router_addr, alice_tag_router, pl_sw).await);
+    assert!(sw_out > 8_000);
+    // Verify vault Merkle tree was NEVER touched (`nextLeafIndex() == 0`)!
+    let v_leaves = u64::from_le_bytes(
+        w.call_ok(vault_addr, [0u8; 32], Vec::from(fip4_selector("nextLeafIndex()")))
+            .await
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(v_leaves, 0, "B6 shorter exit must not insert Vault notes");
+
+    // Verify sEUR.escrowClaimAmount(swap_claim) == sw_out & redeem directly via shieldedClaimFromEscrow!
+    let mut pl_chk = Vec::from(fip4_selector("escrowClaimAmount(bytes32)"));
+    pl_chk.extend_from_slice(&swap_claim);
+    assert_eq!(read_u128_le(&w.call_ok(seur, [0u8; 32], pl_chk).await), sw_out);
+
+    let redeem_token_claim = |tok: Address, ds_b: [u8; 32], ds_k: KoalaDigest, c_nonce: KoalaDigest, c_cm: [u8; 32], amt: u128, seed: u8| {
+        let c_nf = d_bytes(&p2_sponge(DOM_FS_CLAIM_NF, &[ds_k, claim_sec, bytes32_to_koala_strict(&c_cm).unwrap()]));
+        let m0 = d_hash(b"m0");
+        let s0 = d_hash(b"s0");
+        let st0 = p2_sponge(DOM_FRC34_OWNER, &[alice_pk, d_hash(&[seed; 32])]);
+        let bl0 = d_hash(&[seed.wrapping_add(1); 32]);
+        let mt0 = p2_sponge(DOM_FRC34_MAP, &[ds_k, m0, s0]);
+        let cm0 = d_bytes(&p2_sponge(DOM_FRC34_ENTRY, &[mt0, st0, limbs5_pad8(u128_to_limbs5(amt)), bl0]));
+        let st1 = d_hash(&[seed.wrapping_add(2); 32]);
+        let bl1 = d_hash(&[seed.wrapping_add(3); 32]);
+        let cm1 = d_bytes(&p2_sponge(DOM_FRC34_ENTRY, &[mt0, st1, limbs5_pad8(u128_to_limbs5(0)), bl1]));
+        let enc = b"redeemed".to_vec();
+        let (aux, _) = k_hash(&enc);
+        let proof = prove_circuit(
+            circuit_by_name(&faucet34_c, "shieldedClaimFromEscrow"),
+            tok,
+            &HashMap::from([
+                ("claimSecret", claim_sec), ("claimNonce", c_nonce),
+                ("outMap0", m0), ("outSlot0", s0), ("outStealth0", st0), ("outBlind0", bl0),
+                ("outMap1", m0), ("outSlot1", s0), ("outStealth1", st1), ("outBlind1", bl1),
+            ]),
+            &HashMap::from([("valOut0", amt), ("valOut1", 0)]),
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::from([
+                ("domainSep", ds_b), ("claimCommitment", c_cm), ("claimNf", c_nf),
+                ("outCm0", cm0), ("outCm1", cm1), ("auxHash", aux),
+            ]),
+            &HashMap::from([("amount", amt)]),
+            &HashMap::new(),
+            seed,
+        );
+        let mut pl = Vec::from(fip4_selector("shieldedClaimFromEscrow(bytes32,bytes32,bytes32,bytes32,bytes32,uint128,bytes32,bytes,bytes)"));
+        pl.extend_from_slice(&ds_b);
+        pl.extend_from_slice(&c_cm);
+        pl.extend_from_slice(&c_nf);
+        pl.extend_from_slice(&cm0);
+        pl.extend_from_slice(&cm1);
+        pl.extend_from_slice(&amt.to_le_bytes());
+        pl.extend_from_slice(&aux);
+        push_fip4_bytes(&mut pl, &enc);
+        push_l2_proof(&mut pl, &proof);
+        pl
+    };
+    assert_eq!(w.call_ok(seur, [0x54; 32], redeem_token_claim(seur, ds_e_b, ds_e_k, swap_nonce, swap_claim, sw_out, 84)).await, vec![1u8]);
+
+    // 6. Withdraw leftover 15_000 sGOLD credit via `withdrawCreditToClaim` and redeem!
+    let wd_nonce = d_hash(b"b6-wd-nonce");
+    let wd_claim = d_bytes(&p2_sponge(DOM_FS_CLAIM, &[ds_g_k, claim_sec, wd_nonce]));
+    let mut pl_wd = Vec::from(fip4_selector("withdrawCreditToClaim(tag32,uint128,bytes32)"));
+    pl_wd.extend_from_slice(sgold.as_bytes());
+    pl_wd.extend_from_slice(&15_000u128.to_le_bytes());
+    pl_wd.extend_from_slice(&wd_claim);
+    assert_eq!(w.call_ok(router_addr, alice_tag_router, pl_wd).await, vec![1u8]);
+    assert_eq!(w.call_ok(sgold, [0x55; 32], redeem_token_claim(sgold, ds_g_b, ds_g_k, wd_nonce, wd_claim, 15_000, 85)).await, vec![1u8]);
+
+    // 7. Remove half LP via `removeLiquidityToClaims` and redeem BOTH sGOLD & sEUR claims!
+    let rm_g_nonce = d_hash(b"b6-rm-g");
+    let rm_e_nonce = d_hash(b"b6-rm-e");
+    let rm_g_claim = d_bytes(&p2_sponge(DOM_FS_CLAIM, &[ds_g_k, claim_sec, rm_g_nonce]));
+    let rm_e_claim = d_bytes(&p2_sponge(DOM_FS_CLAIM, &[ds_e_k, claim_sec, rm_e_nonce]));
+    let mut pl_rm = Vec::from(fip4_selector("removeLiquidityToClaims(tag32,tag32,uint256,uint256,uint256,bytes32,bytes32,u64)"));
+    pl_rm.extend_from_slice(sgold.as_bytes());
+    pl_rm.extend_from_slice(seur.as_bytes());
+    pl_rm.extend_from_slice(&u256_le(lp_minted / 2));
+    pl_rm.extend_from_slice(&u256_le(1));
+    pl_rm.extend_from_slice(&u256_le(1));
+    pl_rm.extend_from_slice(&rm_g_claim);
+    pl_rm.extend_from_slice(&rm_e_claim);
+    pl_rm.extend_from_slice(&deadline.to_le_bytes());
+    let rm_out = w.call_ok(router_addr, alice_tag_router, pl_rm).await;
+    let rm_g_amt = read_u256_u128(&rm_out[0..32]);
+    let rm_e_amt = read_u256_u128(&rm_out[32..64]);
+    assert!(rm_g_amt > 20_000 && rm_e_amt > 15_000);
+    assert_eq!(w.call_ok(sgold, [0x56; 32], redeem_token_claim(sgold, ds_g_b, ds_g_k, rm_g_nonce, rm_g_claim, rm_g_amt, 86)).await, vec![1u8]);
+    assert_eq!(w.call_ok(seur, [0x57; 32], redeem_token_claim(seur, ds_e_b, ds_e_k, rm_e_nonce, rm_e_claim, rm_e_amt, 87)).await, vec![1u8]);
+
+    // 8. Mixed FRC-20 (tUSD) -> FRC-34 (sEUR) atomic 105-byte `onFRC20Received` mode 1 token-claim swap!
+    // Fund tUSD credit via push `transferAndCall(router, 40_000, alice_tag_router)` + pair tUSD/sEUR
+    let mut pl_p1 = Vec::from(fip4_selector("transferAndCall(tag32,uint256,bytes)"));
+    pl_p1.extend_from_slice(router_addr.as_bytes());
+    pl_p1.extend_from_slice(&u256_le(40_000));
+    push_fip4_bytes(&mut pl_p1, &alice_tag_router);
+    assert_eq!(w.call_ok(tusd, alice_tag_tusd, pl_p1).await, vec![1u8]);
+
+    let mut pl_add2 = Vec::from(fip4_selector("addLiquidity(tag32,tag32,uint256,uint256,uint256,uint256,tag32,u64)"));
+    pl_add2.extend_from_slice(tusd.as_bytes());
+    pl_add2.extend_from_slice(seur.as_bytes());
+    pl_add2.extend_from_slice(&u256_le(30_000));
+    pl_add2.extend_from_slice(&u256_le(30_000));
+    pl_add2.extend_from_slice(&u256_le(30_000));
+    pl_add2.extend_from_slice(&u256_le(30_000));
+    pl_add2.extend_from_slice(router_addr.as_bytes());
+    pl_add2.extend_from_slice(&deadline.to_le_bytes());
+    w.call_ok(router_addr, alice_tag_router, pl_add2).await;
+
+    let mix_nonce = d_hash(b"b6-mix-105");
+    let mix_claim = d_bytes(&p2_sponge(DOM_FS_CLAIM, &[ds_e_k, claim_sec, mix_nonce]));
+    let mut cb105 = Vec::with_capacity(105);
+    cb105.push(1u8); // mode 1 = swapToTokenClaim
+    cb105.extend_from_slice(seur.as_bytes());
+    cb105.extend_from_slice(&mix_claim);
+    cb105.extend_from_slice(&u256_le(4_000));
+    cb105.extend_from_slice(&deadline.to_le_bytes());
+    assert_eq!(cb105.len(), 105);
+
+    let mut pl_p2 = Vec::from(fip4_selector("transferAndCall(tag32,uint256,bytes)"));
+    pl_p2.extend_from_slice(router_addr.as_bytes());
+    pl_p2.extend_from_slice(&u256_le(5_000));
+    push_fip4_bytes(&mut pl_p2, &cb105);
+    assert_eq!(w.call_ok(tusd, alice_tag_tusd, pl_p2).await, vec![1u8]);
+
+    let mut pl_chk2 = Vec::from(fip4_selector("escrowClaimAmount(bytes32)"));
+    pl_chk2.extend_from_slice(&mix_claim);
+    let mix_out = read_u128_le(&w.call_ok(seur, [0u8; 32], pl_chk2).await);
+    assert!(mix_out > 4_000);
+    assert_eq!(w.call_ok(seur, [0x58; 32], redeem_token_claim(seur, ds_e_b, ds_e_k, mix_nonce, mix_claim, mix_out, 88)).await, vec![1u8]);
+}
+
+/// B8 End-to-End Test: WFORT immutable wrapper + Native FORT router paths & negative security checks.
+#[tokio::test]
+async fn test_9_b8_wfort_and_native_fort_router_paths() {
+    let wfort_c = compile_contract("contracts/tokens/WFORT.for");
+    let tusd_c = compile_contract("contracts/tokens/ScopedPermitFRC20.for");
+    let vault_c = compile_contract("contracts/core/ShieldedAssetVault.for");
+    let pair_c = compile_contract("contracts/v2/FortSwapV2Pair.for");
+    let factory_c = compile_contract("contracts/v2/FortSwapV2Factory.for");
+    let router_c = compile_contract("contracts/v2/FortSwapV2Router.for");
+
+    let mut w = World::new();
+    let genesis_hash = sha3_256(b"b8-wfort-genesis");
+    let alice_wallet = ShieldedWallet::generate().unwrap();
+    let bob_wallet = ShieldedWallet::generate().unwrap();
+    let eve_sk_raw = sha3_256(b"b8-eve-sk");
+
+    let wfort_addr = Address([0xA1; 32]);
+    let tusd_addr = Address([0xA2; 32]);
+    let vault_addr = Address([0xA3; 32]);
+    let pair_impl = Address([0xA4; 32]);
+    let factory_addr = Address([0xA5; 32]);
+    let router_addr = Address([0xA6; 32]);
+
+    let alice_tag_wfort = alice_wallet.derive_caller_tag(&wfort_addr, None);
+    let alice_tag_tusd = alice_wallet.derive_caller_tag(&tusd_addr, None);
+    let alice_tag_router = alice_wallet.derive_caller_tag(&router_addr, None);
+    let bob_tag_tusd = bob_wallet.derive_caller_tag(&tusd_addr, None);
+    let eve_tag_router = scoped_tag(&eve_sk_raw, router_addr);
+
+    // 1. Deploy WFORT before router and assert router.WFORT() == wfort_addr
+    let mut init_wf = Vec::new();
+    init_wf.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
+    init_wf.extend_from_slice(&genesis_hash);
+    w.deploy(wfort_addr, &wfort_c, alice_tag_wfort, init_wf).await;
+
+    let mut init_tu = Vec::new();
+    push_fip4_bytes(&mut init_tu, b"Test USD");
+    push_fip4_bytes(&mut init_tu, b"tUSD");
+    init_tu.push(18);
+    push_fip4_bytes(&mut init_tu, b"");
+    init_tu.extend_from_slice(&u256_le(100_000_000_000_000_000_000_000)); // 100k tUSD
+    init_tu.extend_from_slice(&alice_tag_tusd);
+    init_tu.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
+    init_tu.extend_from_slice(&genesis_hash);
+    w.deploy(tusd_addr, &tusd_c, alice_tag_tusd, init_tu).await;
+
+    let mut init_v = Vec::new();
+    init_v.extend_from_slice(&[0u8; 32]);
+    init_v.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
+    w.deploy(vault_addr, &vault_c, [0x61; 32], init_v).await;
+    w.deploy(pair_impl, &pair_c, [0x62; 32], Vec::new()).await;
+
+    let mut init_f = Vec::new();
+    init_f.extend_from_slice(&alice_tag_router);
+    init_f.extend_from_slice(vault_addr.as_bytes());
+    init_f.extend_from_slice(pair_impl.as_bytes());
+    init_f.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
+    w.deploy(factory_addr, &factory_c, alice_tag_router, init_f).await;
+
+    let mut init_r = Vec::new();
+    init_r.extend_from_slice(factory_addr.as_bytes());
+    init_r.extend_from_slice(vault_addr.as_bytes());
+    init_r.extend_from_slice(wfort_addr.as_bytes());
+    w.deploy(router_addr, &router_c, alice_tag_router, init_r).await;
+
+    let got_wfort = w.call_ok(router_addr, [0u8; 32], Vec::from(fip4_selector("WFORT()"))).await;
+    assert_eq!(got_wfort, wfort_addr.as_bytes());
+
+    let one_fort: u128 = 1_000_000_000_000_000_000;
+    let assert_backing = |w_ref: &World, expected: u128| {
+        let cs = w_ref
+            .provider
+            .get_custody_state(&wfort_addr)
+            .unwrap()
+            .unwrap_or_default();
+        assert_eq!(cs.custody_balance, expected, "host custody_balance != expected");
+    };
+
+    // 2. Wrap 10 FORT and assert backing() & host custody both == 10 FORT; unwrap 1 FORT into spendable wallet note!
+    let mut pl_dep = Vec::from(fip4_selector("deposit(tag32)"));
+    pl_dep.extend_from_slice(&alice_tag_wfort);
+    let (dep_out, _) = w.call_ok_with_value(wfort_addr, alice_tag_wfort, pl_dep, 10 * one_fort).await;
+    assert_eq!(read_u128_le(&dep_out), 10 * one_fort);
+    assert_backing(&w, 10 * one_fort);
+
+    let bk_out = w.call_ok(wfort_addr, [0u8; 32], Vec::from(fip4_selector("backing()"))).await;
+    assert_eq!(read_u128_le(&bk_out[0..16]), 10 * one_fort);
+    assert_eq!(read_u128_le(&bk_out[16..32]), 10 * one_fort);
+
+    let (unwrap_note, unwrap_enc) =
+        EncryptedNote::seal(&alice_wallet.payment_address(), one_fort, NATIVE_FORT_ASSET_ID, b"wfort-1").unwrap();
+    let unwrap_env = encode_fip115_sealed_envelope_1332(&unwrap_note, &unwrap_enc);
+    let mut pl_uw = Vec::from(fip4_selector("withdraw(uint128,bytes)"));
+    pl_uw.extend_from_slice(&one_fort.to_le_bytes());
+    push_fip4_bytes(&mut pl_uw, &unwrap_env);
+    let uw_res = w.call(wfort_addr, alice_tag_wfort, pl_uw.clone()).await;
+    let uw_out = match &uw_res.status {
+        VmStatus::Success(o) => o.clone(),
+        other => panic!("WFORT.withdraw failed: {other:?}"),
+    };
+    assert_eq!(uw_out, unwrap_note.commitment());
+    let uw_notes = &uw_res.write_batch.as_ref().unwrap().new_notes;
+    assert_eq!(uw_notes.len(), 1);
+    let opened = alice_wallet
+        .try_open_note(&uw_notes[0].0, &uw_notes[0].1)
+        .expect("Alice wallet MUST decrypt & open WFORT emitted note!");
+    assert_eq!(opened.value, one_fort);
+    assert_backing(&w, 9 * one_fort);
+
+    // Negative: reused envelope MUST revert!
+    let reuse_res = w.call(wfort_addr, alice_tag_wfort, pl_uw).await;
+    assert!(!matches!(reuse_res.status, VmStatus::Success(_)), "reused envelope MUST revert");
+
+    // Negative: bad-length / mismatched envelope MUST revert!
+    let mut pl_bad_env = Vec::from(fip4_selector("withdraw(uint128,bytes)"));
+    pl_bad_env.extend_from_slice(&one_fort.to_le_bytes());
+    push_fip4_bytes(&mut pl_bad_env, &[0xAA; 100]);
+    assert!(!matches!(w.call(wfort_addr, alice_tag_wfort, pl_bad_env).await.status, VmStatus::Success(_)));
+
+    // Negative: unwrapping more than held MUST revert!
+    let (over_note, over_enc) =
+        EncryptedNote::seal(&alice_wallet.payment_address(), 20 * one_fort, NATIVE_FORT_ASSET_ID, b"").unwrap();
+    let mut pl_over = Vec::from(fip4_selector("withdraw(uint128,bytes)"));
+    pl_over.extend_from_slice(&(20 * one_fort).to_le_bytes());
+    push_fip4_bytes(&mut pl_over, &encode_fip115_sealed_envelope_1332(&over_note, &over_enc));
+    assert!(!matches!(w.call(wfort_addr, alice_tag_wfort, pl_over).await.status, VmStatus::Success(_)));
+
+    // Negative: non-payable call carrying value MUST revert!
+    let mut pl_np = Vec::from(fip4_selector("transfer(tag32,uint256)"));
+    pl_np.extend_from_slice(&alice_tag_wfort);
+    pl_np.extend_from_slice(&u256_le(1));
+    assert!(!matches!(w.call_with_value(wfort_addr, alice_tag_wfort, pl_np, Some(one_fort)).await.status, VmStatus::Success(_)));
+
+    // Negative: plain FORT empty calldata to WFORT MUST revert!
+    assert!(!matches!(w.call_with_value(wfort_addr, alice_tag_wfort, Vec::new(), Some(one_fort)).await.status, VmStatus::Success(_)));
+
+    // Negative: native FORT sent straight to vault.depositDirectToPool & createPair(tag32(0), ...) MUST revert!
+    let mut pl_vraw = Vec::from(fip4_selector("depositDirectToPool(tag32,tag32,uint128)"));
+    pl_vraw.extend_from_slice(router_addr.as_bytes());
+    pl_vraw.extend_from_slice(&[0u8; 32]);
+    pl_vraw.extend_from_slice(&one_fort.to_le_bytes());
+    assert!(!matches!(w.call_with_value(vault_addr, alice_tag_router, pl_vraw, Some(one_fort)).await.status, VmStatus::Success(_)));
+
+    let mut pl_cp0 = Vec::from(fip4_selector("createPair(tag32,tag32)"));
+    pl_cp0.extend_from_slice(&[0u8; 32]);
+    pl_cp0.extend_from_slice(tusd_addr.as_bytes());
+    assert!(!matches!(w.call(factory_addr, alice_tag_router, pl_cp0).await.status, VmStatus::Success(_)));
+
+    // 3. Open a 5 FORT / 500 tUSD pool via tUSD credit + WFORT.depositAndCall(router, 201-byte mode 3 addLiquidity!)
+    let deadline = w.ts_ms + 300_000;
+    let mut pl_tu_cred = Vec::from(fip4_selector("transferAndCall(tag32,uint256,bytes)"));
+    pl_tu_cred.extend_from_slice(router_addr.as_bytes());
+    pl_tu_cred.extend_from_slice(&u256_le(600 * one_fort));
+    push_fip4_bytes(&mut pl_tu_cred, &alice_tag_router);
+    assert_eq!(w.call_ok(tusd_addr, alice_tag_tusd, pl_tu_cred).await, vec![1u8]);
+
+    let mut cb201 = Vec::with_capacity(201);
+    cb201.push(3u8); // mode 3 = atomic push + addLiquidity
+    cb201.extend_from_slice(&alice_tag_router);
+    cb201.extend_from_slice(tusd_addr.as_bytes());
+    cb201.extend_from_slice(&u256_le(500 * one_fort));
+    cb201.extend_from_slice(&u256_le(5 * one_fort));
+    cb201.extend_from_slice(&u256_le(500 * one_fort));
+    cb201.extend_from_slice(router_addr.as_bytes());
+    cb201.extend_from_slice(&deadline.to_le_bytes());
+    assert_eq!(cb201.len(), 201);
+
+    let mut pl_dac = Vec::from(fip4_selector("depositAndCall(tag32,bytes)"));
+    pl_dac.extend_from_slice(router_addr.as_bytes());
+    push_fip4_bytes(&mut pl_dac, &cb201);
+    w.call_ok_with_value(wfort_addr, alice_tag_wfort, pl_dac, 5 * one_fort).await;
+    assert_backing(&w, 14 * one_fort);
+
+    // 4. Swap 1 native FORT -> tUSD for Bob in ONE tx via `WFORT.depositAndCall(router, 104B swap payload)`!
+    let mut cb104 = Vec::with_capacity(104);
+    cb104.extend_from_slice(tusd_addr.as_bytes());
+    cb104.extend_from_slice(&bob_tag_tusd);
+    cb104.extend_from_slice(&u256_le(80 * one_fort));
+    cb104.extend_from_slice(&deadline.to_le_bytes());
+    let mut pl_sw_f2t = Vec::from(fip4_selector("depositAndCall(tag32,bytes)"));
+    pl_sw_f2t.extend_from_slice(router_addr.as_bytes());
+    push_fip4_bytes(&mut pl_sw_f2t, &cb104);
+    w.call_ok_with_value(wfort_addr, alice_tag_wfort, pl_sw_f2t, one_fort).await;
+    assert_backing(&w, 15 * one_fort);
+
+    let mut pl_bb = Vec::from(fip4_selector("balanceOf(tag32)"));
+    pl_bb.extend_from_slice(&bob_tag_tusd);
+    let bob_tusd = read_u256_u128(&w.call_ok(tusd_addr, bob_tag_tusd, pl_bb).await);
+    assert!(bob_tusd > 82 * one_fort && bob_tusd < 84 * one_fort, "unexpected FORT->tUSD out: {bob_tusd}");
+
+    // 5. Swap 100 tUSD -> native FORT via `swapExactTokensForFORT` (exact payout 0.9 FORT + excess credited to WFORT)!
+    let payout_fort: u128 = 900_000_000_000_000_000; // 0.9 FORT
+    let (sw_note, sw_enc) =
+        EncryptedNote::seal(&bob_wallet.payment_address(), payout_fort, NATIVE_FORT_ASSET_ID, b"swap-out").unwrap();
+    let sw_env = encode_fip115_sealed_envelope_1332(&sw_note, &sw_enc);
+
+    let mut pl_sw_t2f = Vec::from(fip4_selector("swapExactTokensForFORT(uint256,uint256,tag32,uint256,bytes,u64)"));
+    pl_sw_t2f.extend_from_slice(&u256_le(100 * one_fort));
+    pl_sw_t2f.extend_from_slice(&u256_le(payout_fort));
+    pl_sw_t2f.extend_from_slice(tusd_addr.as_bytes());
+    pl_sw_t2f.extend_from_slice(&u256_le(payout_fort));
+    push_fip4_bytes(&mut pl_sw_t2f, &sw_env);
+    pl_sw_t2f.extend_from_slice(&deadline.to_le_bytes());
+    let sw_res = w.call(router_addr, alice_tag_router, pl_sw_t2f).await;
+    let sw_out_fort = match &sw_res.status {
+        VmStatus::Success(o) => read_u256_u128(o),
+        other => panic!("swapExactTokensForFORT failed: {other:?}"),
+    };
+    assert!(sw_out_fort > payout_fort);
+    let sw_notes = &sw_res.write_batch.as_ref().unwrap().new_notes;
+    assert_eq!(sw_notes.len(), 1);
+    let bob_opened = bob_wallet
+        .try_open_note(&sw_notes[0].0, &sw_notes[0].1)
+        .expect("Bob MUST decrypt swapExactTokensForFORT output note!");
+    assert_eq!(bob_opened.value, payout_fort);
+    assert_backing(&w, 15 * one_fort - payout_fort);
+
+    // Negative: outsider (Eve) CANNOT unwrap Alice's excess WFORT credit!
+    let excess_wfort = sw_out_fort - payout_fort;
+    let (eve_note, eve_enc) =
+        EncryptedNote::seal(&bob_wallet.payment_address(), excess_wfort, NATIVE_FORT_ASSET_ID, b"").unwrap();
+    let mut pl_steal = Vec::from(fip4_selector("withdrawCreditAsFORT(uint128,bytes)"));
+    pl_steal.extend_from_slice(&excess_wfort.to_le_bytes());
+    push_fip4_bytes(&mut pl_steal, &encode_fip115_sealed_envelope_1332(&eve_note, &eve_enc));
+    assert!(!matches!(w.call(router_addr, eve_tag_router, pl_steal).await.status, VmStatus::Success(_)));
+
+    // 6. Remove half liquidity via `removeLiquidityFORT` and receive tUSD + sealed native FORT!
+    let mut pl_gp = Vec::from(fip4_selector("getPair(tag32,tag32)"));
+    pl_gp.extend_from_slice(tusd_addr.as_bytes());
+    pl_gp.extend_from_slice(wfort_addr.as_bytes());
+    let pair_addr = Address(w.call_ok(factory_addr, [0u8; 32], pl_gp).await.try_into().unwrap());
+
+    let mut pl_lp = Vec::from(fip4_selector("userLpCredit(tag32,tag32)"));
+    pl_lp.extend_from_slice(&alice_tag_router);
+    pl_lp.extend_from_slice(pair_addr.as_bytes());
+    let alice_lp = read_u256_u128(&w.call_ok(router_addr, [0u8; 32], pl_lp).await);
+    assert!(alice_lp > 0);
+
+    let rm_payout: u128 = 2 * one_fort;
+    let (rm_note, rm_enc) =
+        EncryptedNote::seal(&alice_wallet.payment_address(), rm_payout, NATIVE_FORT_ASSET_ID, b"rm-liq").unwrap();
+    let mut pl_rmf = Vec::from(fip4_selector("removeLiquidityFORT(tag32,uint256,uint256,uint256,tag32,uint256,bytes,u64)"));
+    pl_rmf.extend_from_slice(tusd_addr.as_bytes());
+    pl_rmf.extend_from_slice(&u256_le(alice_lp / 2));
+    pl_rmf.extend_from_slice(&u256_le(1));
+    pl_rmf.extend_from_slice(&u256_le(rm_payout));
+    pl_rmf.extend_from_slice(&alice_tag_tusd);
+    pl_rmf.extend_from_slice(&u256_le(rm_payout));
+    push_fip4_bytes(&mut pl_rmf, &encode_fip115_sealed_envelope_1332(&rm_note, &rm_enc));
+    pl_rmf.extend_from_slice(&deadline.to_le_bytes());
+    let rmf_res = w.call(router_addr, alice_tag_router, pl_rmf).await;
+    assert!(matches!(rmf_res.status, VmStatus::Success(_)), "removeLiquidityFORT failed: {:?}", rmf_res.status);
+    let rm_notes = &rmf_res.write_batch.as_ref().unwrap().new_notes;
+    assert_eq!(rm_notes.len(), 1);
+    let rm_opened = alice_wallet
+        .try_open_note(&rm_notes[0].0, &rm_notes[0].1)
+        .expect("Alice MUST decrypt removeLiquidityFORT note!");
+    assert_eq!(rm_opened.value, rm_payout);
+    assert_backing(&w, 15 * one_fort - payout_fort - rm_payout);
 }

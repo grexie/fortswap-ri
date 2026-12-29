@@ -2,8 +2,7 @@
 pragma forlica ^0.8.0;
 
 /// @title IFortSwapVault — Unified FIP-114 Level 2 Shielded Multi-Asset Settlement & ERC-6909 Vault
-/// @notice Supports ANY FRC-20, FRC-34 (Escrow-enabled or Legacy FRC-4634 steward-bridged),
-///         and Native Shielded FORT (FIP-115 Mode A, `asset == tag32(0)`).
+/// @notice Supports ANY FRC-20 (including WFORT for native FORT) and FRC-34 (Escrow-enabled or Legacy FRC-4634).
 interface IFortSwapVault {
     function domainSeparator() external view returns (bytes32);
     function assetKind(tag32 asset) external view returns (uint8);
@@ -17,13 +16,17 @@ interface IFortSwapVault {
     function poolTransferCredit(tag32 asset, tag32 toPool, uint128 amount) external returns (bool);
 
     /// @notice Pool disburses `amount` of `asset` from its credited vault reserve into a fresh
-    ///         unlinkable shielded claim commitment (zero wallet address exposure, exact amountOut).
+    ///         unlinkable shielded claim commitment inside the Vault (zero wallet address exposure, exact amountOut).
     function poolEmitShieldedClaim(tag32 asset, bytes32 claimCommitment, uint128 amount) external returns (bool);
 
-    /// @notice Pool disburses `amount` of `asset` directly to a recipient tag (FRC-20) or escrow contract (FRC-34Escrow).
+    /// @notice Pool disburses `amount` of `asset` directly to an FRC-20 tag or an opted-in FRC-34Escrow receiver contract.
     function poolDisburseDirect(tag32 asset, tag32 recipient, uint128 amount) external returns (bool);
 
-    /// @notice Direct non-shielded deposit of Native FORT or contract-owned FRC-20 into a target pool's vault balance.
+    /// @notice Pool disburses `amount` of `asset` directly into a token-level FRC-34 escrow claim (shorter exit,
+    ///         no intermediate vault note; for FRC-20 treats `tokenClaimCommitment` as the direct `tag32` recipient).
+    function poolDisburseToClaim(tag32 asset, bytes32 tokenClaimCommitment, uint128 amount) external returns (bool);
+
+    /// @notice Direct non-shielded deposit of contract-owned FRC-20 (including WFORT) into a target pool's vault balance.
     function depositDirectToPool(tag32 pool, tag32 asset, uint128 amount) external returns (bool);
 
     /// @notice Depositor-bound direct pool funding from an FRC-34Escrow receipt (prevents escrow front-running).

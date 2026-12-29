@@ -32,15 +32,18 @@ build_contract() {
     args+=(--circuits "$OUT_DIR/$name.circuits.json")
   fi
   "$FORC_BIN" "${args[@]}"
-  local sz
+  local sz wasm_sz
   sz=$(wc -c < "$OUT_DIR/$name.solid" | tr -d ' ')
-  if [ "$sz" -gt 65536 ]; then
-    echo "ERROR: $name.solid exceeds 65,536 byte Fortitude cap ($sz bytes)" >&2
+  wasm_sz=$(wc -c < "$OUT_DIR/$name.wasm" | tr -d ' ')
+  if [ "$sz" -gt 65536 ] || [ "$wasm_sz" -gt 65536 ]; then
+    echo "ERROR: $name exceeds 65,536 byte Fortitude cap (solid=$sz B, wasm=$wasm_sz B)" >&2
     exit 1
   fi
 }
 
+build_contract "contracts/tokens/WFORT.for"                         "WFORT"                              1
 build_contract "contracts/tokens/ShieldedFRC34Token.for"            "ShieldedFRC34Token"                 1
+build_contract "contracts/tokens/TestShieldedFRC34Token.for"        "TestShieldedFRC34Token"             1
 build_contract "contracts/tokens/ScopedPermitFRC20.for"             "ScopedPermitFRC20"                  1
 build_contract "contracts/core/ShieldedAssetVault.for"              "ShieldedAssetVault"                 1
 build_contract "contracts/v2/FortSwapV2Pair.for"                    "FortSwapV2Pair"                     1
@@ -55,5 +58,5 @@ build_contract "contracts/v4/hooks/ShieldedDynamicFeeHook.for"      "ShieldedDyn
 build_contract "contracts/v4/FortSwapV4Router.for"                  "FortSwapV4Router"                   1
 
 echo ""
-echo "All 13 FortSwap RI contracts compiled cleanly (<= 65,536 B each):"
-ls -lh "$OUT_DIR"/*.solid
+echo "All 15 FortSwap RI contracts compiled cleanly (<= 65,536 B each):"
+ls -lh "$OUT_DIR"/*.solid "$OUT_DIR"/*.wasm

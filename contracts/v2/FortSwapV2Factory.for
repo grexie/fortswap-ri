@@ -5,8 +5,9 @@ import "../interfaces/IFRC165.for";
 import "../interfaces/IFortSwapV2.for";
 
 /// @title FortSwapV2Factory — Permissionless FORTCLN1 Factory for Shielded Uniswap V2 Pairs
-/// @notice Clones `FortSwapV2Pair` for ANY ordered (FRC-20 / FRC-34 / Native FORT) token pair
+/// @notice Clones `FortSwapV2Pair` for ANY ordered (FRC-20 / WFORT / FRC-34) token pair
 ///         using Fortitude Protocol V12 `cloneContract` (zero bytecode re-upload, creator-only 0x00000000 init).
+///         Native FORT pairs MUST use immutable `WFORT` (raw `tag32(0)` is rejected).
 contract FortSwapV2Factory is IFortSwapV2Factory, IFRC165 {
     tag32 public feeTo;
     tag32 public feeToSetter;
@@ -45,7 +46,7 @@ contract FortSwapV2Factory is IFortSwapV2Factory, IFRC165 {
             t0 = tokenB;
             t1 = tokenA;
         }
-        require(t1 != tag32(0), "V2F: ZERO_PAIR");
+        require(t0 != tag32(0) && t1 != tag32(0), "V2F: USE_WFORT_FOR_NATIVE");
         require(getPair[t0][t1] == tag32(0), "V2F: PAIR_EXISTS");
 
         bytes32 salt = sha3(abi.encode(t0, t1));

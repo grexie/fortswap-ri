@@ -96,3 +96,10 @@ interface IFRC34Escrow {
     function openEscrowClaim(bytes32 claimCommitment, uint128 amount) external returns (bool);
     function escrowClaimAmount(bytes32 claimCommitment) external view returns (uint128);
 }
+
+/// @title IFRC34EscrowReceiver — Explicit Opt-In Hook for Contracts Receiving Direct FRC-34 Escrow
+/// @notice Prevents `ShieldedAssetVault.poolDisburseDirect` from accidentally transferring FRC-34 escrow
+///         to a user wallet tag (which has no contract code and cannot spend contract-only escrow).
+interface IFRC34EscrowReceiver {
+    function acceptsFRC34Escrow() external view returns (bool);
+}

@@ -8,17 +8,18 @@ import "../interfaces/IFortSwapVault.for";
 
 /// @title ShieldedAssetVault — Unified FIP-114 Level 2 Multi-Asset Shielded Settlement & ERC-6909 Vault
 /// @notice Enables FortSwap V2, V3, and V4 to trade ANY pair of:
-///         - KIND_NATIVE_FORT  (0): Native shielded FORT (`asset == tag32(0)`) via FIP-115 Mode A custody
-///         - KIND_FRC20        (1): Any FRC-20 token (`0xb03c3088`) with balance-delta verification
+///         - KIND_FRC20        (1): Any FRC-20 token (`0xb03c3088`, including `WFORT` for native FORT)
+///                                  with balance-delta verification
 ///         - KIND_FRC34_ESCROW (2): Any permissionless escrow-capable FRC-34 token (`IFRC34Escrow`)
 ///         - KIND_FRC34_LEGACY (3): Any unmodified FRC-34 token (`0x8aca7b37`, e.g., Maranaia `sPRV`)
 ///                                  via FRC-4634 steward-attested custody & private redemption claims
+///         Native FORT (`tag32(0)`) MUST be wrapped through immutable `WFORT` before entering the Vault.
 ///
 ///         All internal user balances live in a single depth-20 KoalaBear Poseidon2 Merkle tree (`notes`)
 ///         with domain-separated multi-asset commitments:
 ///           `noteCm = Poseidon2(0x46545301, domainSep, assetHash, stealth, limbs5(amount), blinding)`
 ///         so swaps, LP deposits, and fee collections never expose persistent user wallet addresses.
-contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC165 {
+contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowReceiver, IFRC165 {
     uint8 public constant KIND_NATIVE_FORT = 0;
     uint8 public constant KIND_FRC20 = 1;
     uint8 public constant KIND_FRC34_ESCROW = 2;
@@ -136,12 +137,14 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC165 {
         trackedFrc20Balance[asset] = afterBal;
     }
 
+    function acceptsFRC34Escrow() external pure returns (bool) {
+        return true;
+    }
+
     function _pullUnderlying(tag32 asset, uint8 kind, uint128 amount) internal {
         require(amount > 0, "Vault: zero amount");
         if (kind == KIND_NATIVE_FORT) {
-            require(msg.hasDisclosedValue && msg.disclosedValue == amount, "Vault: FORT value mismatch");
-            uint128 accepted = custody.accept();
-            require(accepted == amount, "Vault: custody accept failed");
+            revert("Vault: wrap native FORT via WFORT");
         } else if (kind == KIND_FRC20) {
             _pullFrc20From(asset, msg.sender, amount);
         } else if (kind == KIND_FRC34_ESCROW) {
@@ -368,7 +371,8 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC165 {
         return true;
     }
 
-    /// @notice Pool disburses credited vault balance directly to an FRC-20 tag or FRC-34Escrow contract.
+    /// @notice Pool disburses credited vault balance directly to an FRC-20 tag or an opted-in
+    ///         `IFRC34EscrowReceiver` contract (rejects bare wallet tags for FRC-34 so escrow cannot be stranded).
     function poolDisburseDirect(tag32 asset, tag32 recipient, uint128 amount) external returns (bool) {
         require(recipient != tag32(0), "Vault: zero recipient");
         require(amount > 0, "Vault: zero amount");
@@ -381,11 +385,41 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC165 {
             require(ok20, "Vault: FRC20 transfer failed");
             trackedFrc20Balance[asset] = IFRC20(asset).balanceOf(this.address);
         } else if (kind == KIND_FRC34_ESCROW) {
+            bool optedIn = false;
+            try IFRC34EscrowReceiver(recipient).acceptsFRC34Escrow() returns (bool ok) {
+                optedIn = ok;
+            } catch {}
+            require(optedIn, "Vault: FRC34 recipient must opt in");
             trackedEscrow[asset] -= amount;
             bool ok34 = IFRC34Escrow(asset).transferEscrow(recipient, amount);
             require(ok34, "Vault: FRC34 escrow transfer failed");
         } else {
             revert("Vault: direct disburse requires FRC20 or FRC34Escrow");
+        }
+        return true;
+    }
+
+    /// @notice Shorter exit for FRC-34Escrow: opens an escrow claim directly on the token contract
+    ///         without an intermediate Vault note (linkable to the swap/burn tx; use `poolEmitShieldedClaim`
+    ///         for stronger unlinkability via Vault notes). For FRC-20 legs, transfers directly to
+    ///         `tag32(tokenClaimCommitment)` so mixed FRC-20/FRC-34 pairs settle in one call.
+    function poolDisburseToClaim(tag32 asset, bytes32 tokenClaimCommitment, uint128 amount) external returns (bool) {
+        require(tokenClaimCommitment != bytes32(0), "Vault: zero claim");
+        require(amount > 0, "Vault: zero amount");
+        tag32 fromPool = msg.sender;
+        require(poolBalance[fromPool][asset] >= amount, "Vault: insufficient pool credit");
+        uint8 kind = _resolveKind(asset);
+        poolBalance[fromPool][asset] -= amount;
+        if (kind == KIND_FRC20) {
+            bool ok20 = IFRC20(asset).transfer(tag32(tokenClaimCommitment), uint256(amount));
+            require(ok20, "Vault: FRC20 transfer failed");
+            trackedFrc20Balance[asset] = IFRC20(asset).balanceOf(this.address);
+        } else if (kind == KIND_FRC34_ESCROW) {
+            trackedEscrow[asset] -= amount;
+            bool ok34 = IFRC34Escrow(asset).openEscrowClaim(tokenClaimCommitment, amount);
+            require(ok34, "Vault: FRC34 openEscrowClaim failed");
+        } else {
+            revert("Vault: claim disburse requires FRC20 or FRC34Escrow");
         }
         return true;
     }

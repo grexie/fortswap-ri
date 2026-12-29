@@ -2,7 +2,7 @@
 
 **FortSwap RI** is the canonical open-source reference implementation of **Shielded Uniswap V2, V3, and V4** written in **Forlica (`.for`)** for the **Fortitude (`FORT`)** deterministic integer-only Solid Wasm blockchain (`wasm32-wasip2`, Protocol V14 / `v0.8.3`).
 
-Every contract compiles cleanly via `forc --storage slots` to **`<= 65,536` bytes (`64 KiB`)** with **zero floating-point opcodes**, **post-quantum Plonky3 KoalaBear + Poseidon2-16 `FIP-114` Level 2 ZK-STARKs**, **`FORTCLN1` factory cloning**, and universal settlement across **any `FRC-20`, `FRC-34`, or native shielded `FORT` (`FIP-115`) pair**.
+Every contract compiles cleanly via `forc --storage slots` to **`<= 65,536` bytes (`64 KiB`)** with **zero floating-point opcodes**, **post-quantum Plonky3 KoalaBear + Poseidon2-16 `FIP-114` Level 2 ZK-STARKs**, **`FORTCLN1` factory cloning**, and universal settlement across **any `FRC-20`, `FRC-34`, or wrapped native `FORT` (`WFORT`, `FIP-115`) pair**.
 
 ---
 
@@ -62,9 +62,9 @@ FortSwap supports **every pair combination** (`FRC-20 / FRC-20`, `FRC-20 / FRC-3
 
 | Kind | Standard | Detection | Custody & Privacy Mechanism |
 |---|---|---|---|
-| `0` | **Native Shielded `FORT`** | `asset == tag32(0)` | `FIP-115` Mode A `custody.accept()` into shielded multi-asset Vault notes |
-| `1` | **Any `FRC-20`** | `supportsInterface(0xb03c3088)` (or default) | Exact balance-delta `transferFrom`/`transfer` wrapped into `FIP-114` Level 2 shielded notes so swaps & LP positions are unlinkable |
-| `2` | **Escrow-Enabled `FRC-34`** | `supportsInterface(IFRC34Escrow)` | **100% permissionless, zero-steward, zero-user-address**: users STARK-prove `shieldedDepositToEscrow(vault)` and redeem swap outputs directly into fresh unlinkable `FRC-34` Merkle leaves via `shieldedClaimFromEscrow` |
+| `0` | **Native Shielded `FORT` (via `WFORT`)** | `asset == tag32(0)` rejected directly in Vault/Factory | Wrap native FORT through immutable **`WFORT`** (`contracts/tokens/WFORT.for`, `custody.accept()` / `custody.emitSealedOutput()`, strict `custodyBalance == totalSupply`) so FORT trades identically to `ScopedPermitFRC20` |
+| `1` | **Any `FRC-20` (incl. `WFORT`)** | `supportsInterface(0xb03c3088)` (or default) | Exact balance-delta `transferFrom`/`transfer` wrapped into `FIP-114` Level 2 shielded notes (`specs/VAULT-NOTES.md`) |
+| `2` | **Escrow-Enabled `FRC-34`** | `supportsInterface(IFRC34Escrow)` | **100% permissionless, zero-steward, zero-user-address**: users STARK-prove `shieldedDepositToEscrow(vault)` and exit either via Vault notes (`swapExactTokensToShieldedClaim` -> `specs/VAULT-NOTES.md`, stronger unlinkability) OR shorter direct token escrow claims (`swapExactTokensToTokenClaim` / `removeLiquidityToClaims` / `withdrawCreditToClaim`, linkable to swap tx) |
 | `3` | **Unmodified Legacy `FRC-34`** | `supportsInterface(0x8aca7b37)` (e.g. Maranaia `sPRV`) | `FRC-4634` steward-attested deposit verified against live `IFRC34.isValidRoot(tokenRoot)` with replay-protected `depositNf` & 1-to-1 private redemption claims |
 
 ### Domain Separators (`< KOALABEAR_MODULUS = 0x7f00_0001`)
@@ -86,16 +86,18 @@ FortSwap supports **every pair combination** (`FRC-20 / FRC-20`, `FRC-20 / FRC-3
 
 ---
 
-## Contract Inventory (All 13 Contracts `<= 65,536 B` Integer-Only `.solid`)
+## Contract Inventory (All 15 Contracts `<= 65,536 B` Integer-Only `.solid`)
 
 | Contract | Source | FIP-114 L2 Circuits | Role |
 |---|---|---|---|
+| `WFORT` | `contracts/tokens/WFORT.for` | 1 | Immutable, admin-free Wrapped Native FORT (`IFRC20`, `IFRC20Push`, `IFRC2634ScopedPermit`, `IWFORT`) using `custody.accept()` and `custody.emitSealedOutput()` |
 | `ShieldedFRC34Token` | `contracts/tokens/ShieldedFRC34Token.for` | 7 | Canonical `FRC-34` (`0x8aca7b37`) + permissionless `IFRC34Escrow` |
+| `TestShieldedFRC34Token` | `contracts/tokens/TestShieldedFRC34Token.for` | 8 | Testnet-only `FRC-34` + `IFRC34Escrow` with fixed-amount, zero-minter-key `shieldedFaucet` circuit |
 | `ScopedPermitFRC20` | `contracts/tokens/ScopedPermitFRC20.for` | 1 | Public `FRC-20` (`0xb03c3088`) + **FRC-2634 Scoped Cross-Contract Permit** (`consumeScopedPermitAndCall` -> `IFRC20Receiver.onFRC20Received`) |
-| `ShieldedAssetVault` | `contracts/core/ShieldedAssetVault.for` | 6 | Unified multi-asset shielded note tree, receiver hook (`onFRC20Received`), & pool settlement hub |
-| `FortSwapV2Pair` | `contracts/v2/FortSwapV2Pair.for` | 3 | Constant-product `x*y=k`, 0.30% fee, UQ112x112 TWAP, flash swaps, `burnTo(to0, to1)`, shielded LP Merkle tree |
-| `FortSwapV2Factory` | `contracts/v2/FortSwapV2Factory.for` | 0 | Permissionless `FORTCLN1` `cloneContract` V2 pair deployer |
-| `FortSwapV2Router` | `contracts/v2/FortSwapV2Router.for` | 1 (`depositFRC20WithTagProof`) | Front-run-safe atomic V2 router supporting `onFRC20Received` push deposits **and 104-byte single-tx atomic FRC-2634 swaps**, beneficiary-bound & replay-nullified `depositFRC20WithTagProof`, beneficiary-bound `depositFRC34Escrow`, `addLiquidity`, `removeLiquidity(..., toA, toB)`, and `swapExactTokensToShieldedClaim` |
+| `ShieldedAssetVault` | `contracts/core/ShieldedAssetVault.for` | 9 | Unified multi-asset shielded note tree (`specs/VAULT-NOTES.md`), `poolDisburseToClaim`, `IFRC34EscrowReceiver` opt-in guard, & pool settlement hub |
+| `FortSwapV2Pair` | `contracts/v2/FortSwapV2Pair.for` | 3 | Constant-product `x*y=k`, 0.30% fee, UQ112x112 TWAP, flash swaps, `burnTo`, `burnToClaims`, `swapToTokenClaim`, shielded LP Merkle tree |
+| `FortSwapV2Factory` | `contracts/v2/FortSwapV2Factory.for` | 0 | Permissionless `FORTCLN1` `cloneContract` V2 pair deployer (rejects raw `tag32(0)`, use `WFORT`) |
+| `FortSwapV2Router` | `contracts/v2/FortSwapV2Router.for` | 1 (`depositFRC20WithTagProof`) | Atomic V2 router (`constructor(factory, vault, wfort)`): `WFORT` native wrap/unwrap (`addLiquidityFORT`, `swapExactTokensForFORT`, `removeLiquidityFORT`, `withdrawCreditAsFORT`), shorter FRC-34 claim exits (`swapExactTokensToTokenClaim`, `removeLiquidityToClaims`, `withdrawCreditToClaim`, `depositCommitmentFor`), and 5 documented `onFRC20Received` payloads (`32B`, `104B`, `105B`, `201B`, `1439B`) |
 | `FortSwapV3Pool` | `contracts/v3/FortSwapV3Pool.for` | 0 | Q64.96 concentrated liquidity, 256-bit tick bitmap, multi-tick crossing, Q128.128 fee growth, TWAP |
 | `FortSwapV3Factory` | `contracts/v3/FortSwapV3Factory.for` | 0 | Permissionless `FORTCLN1` `cloneContract` V3 pool deployer (`100`/`500`/`3000`/`10000` bps) |
 | `FortSwapV3ShieldedPositionManager` | `contracts/v3/FortSwapV3ShieldedPositionManager.for` | 3 | Zero-`caller-tag` unified shielded V3 position mint/burn/collect across all pools |
