@@ -136,7 +136,15 @@ Verifies every `.solid` artifact is strictly `<= 65,536` bytes, integer-only, an
   - **Timing & fee metadata**, plus **small anonymity sets** in thin pools.
   - Production dApps requiring stronger metadata resistance should pair FortSwap with **FIP-103 relayers/paymasters** (so fee payment does not link callers), padded/fixed-denomination trade sizes where practical, or per-block batch settlement.
 
-### 2. Run Full `FortVm` + Real Plonky3 KoalaBear ZK-STARK End-to-End Suite
+### 2. Run Standalone `forc test` Unit Suite (Zero Rust / Zero Devnet Required)
+
+With `forc v0.8.4+` installed from the public Fortitude GitHub Releases or `ghcr.io/grexie/fortitude:v0.8.4`, run in-process `FortVm` unit tests in under 1 ms:
+
+```bash
+forc test contracts/test/FortSwapMathTest.for
+```
+
+### 3. Run Full `FortVm` + Real Plonky3 KoalaBear ZK-STARK End-to-End Suite
 
 ```bash
 cd tests
