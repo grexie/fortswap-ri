@@ -324,9 +324,10 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC165 {
         return true;
     }
 
-    /// @notice Standard Uniswap V2 public LP burn returning proportional token0 & token1 directly via Vault.
-    function burn(tag32 to) external lock returns (uint256 amount0, uint256 amount1) {
-        require(to != tag32(0), "V2: zero to");
+    /// @notice Internal LP burn sending proportional token0 to `to0` and token1 to `to1`
+    ///         (distinct recipients are required for Fortitude wallets whose scoped tags differ per token).
+    function _burnTo(tag32 to0, tag32 to1) internal returns (uint256 amount0, uint256 amount1) {
+        require(to0 != tag32(0) && to1 != tag32(0), "V2: zero to");
         uint128 _r0 = reserve0;
         uint128 _r1 = reserve1;
         uint256 bal0 = uint256(IFortSwapVault(vault).poolBalance(this.address, token0));
@@ -344,8 +345,8 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC165 {
         totalSupply -= liquidity;
         emit Transfer(this.address, tag32(0), liquidity);
 
-        require(IFortSwapVault(vault).poolDisburseDirect(token0, to, uint128(amount0)), "V2: disburse0 failed");
-        require(IFortSwapVault(vault).poolDisburseDirect(token1, to, uint128(amount1)), "V2: disburse1 failed");
+        require(IFortSwapVault(vault).poolDisburseDirect(token0, to0, uint128(amount0)), "V2: disburse0 failed");
+        require(IFortSwapVault(vault).poolDisburseDirect(token1, to1, uint128(amount1)), "V2: disburse1 failed");
 
         uint256 newBal0 = uint256(IFortSwapVault(vault).poolBalance(this.address, token0));
         uint256 newBal1 = uint256(IFortSwapVault(vault).poolBalance(this.address, token1));
@@ -353,7 +354,19 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC165 {
         if (feeOn) {
             kLast = uint256(reserve0) * uint256(reserve1);
         }
-        emit Burn(msg.sender, amount0, amount1, to);
+        emit Burn(msg.sender, amount0, amount1, to0);
+    }
+
+    /// @notice Standard Uniswap V2 public LP burn returning both tokens to a single contract/router `to`.
+    ///         For direct wallet redemptions with distinct per-token scoped tags, use `burnTo(to0, to1)`.
+    function burn(tag32 to) external lock returns (uint256 amount0, uint256 amount1) {
+        return _burnTo(to, to);
+    }
+
+    /// @notice Fortitude-native public LP burn returning token0 to `to0` and token1 to `to1`
+    ///         so wallets with distinct per-contract scoped caller tags can receive both tokens safely.
+    function burnTo(tag32 to0, tag32 to1) external lock returns (uint256 amount0, uint256 amount1) {
+        return _burnTo(to0, to1);
     }
 
     /// @notice FIP-114 Level 2 Shielded LP Burn: STARK-proves ownership of shielded LP shares, returns

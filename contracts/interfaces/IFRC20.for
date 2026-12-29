@@ -17,3 +17,16 @@ interface IFRC20 {
     function allowance(tag32 owner, tag32 spender) external view returns (uint256);
     function transferFrom(tag32 from, tag32 to, uint256 amount) external returns (bool);
 }
+
+/// @title IFRC20Receiver — Atomic Push-Deposit Callback for Per-Contract Scoped Caller Tags
+/// @notice Because Fortitude caller tags are scoped per contract (`Poseidon2(spend_sk, contract)`),
+///         a push flow (`transferAndCall` -> `onFRC20Received`) allows a wallet to deposit or swap
+///         FRC-20 tokens in a single atomic transaction without cross-contract `transferFrom` mismatch.
+interface IFRC20Receiver {
+    function onFRC20Received(tag32 from, uint256 amount, bytes memory data) external returns (bytes4);
+}
+
+/// @title IFRC20Push — Optional Single-Tx Push Extension for FRC-20 Tokens
+interface IFRC20Push {
+    function transferAndCall(tag32 to, uint256 amount, bytes memory data) external returns (bool);
+}

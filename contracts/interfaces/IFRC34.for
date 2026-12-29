@@ -82,13 +82,16 @@ interface IFRC34 {
     ) external returns (bool);
 }
 
-/// @title IFRC34Escrow — Permissionless Contract-Only Escrow Extension for FRC-34 AMM Composability
+/// @title IFRC34Escrow — Permissionless Depositor-Bound Contract-Only Escrow Extension for FRC-34 AMM Composability
 /// @notice Zero user wallet addresses ever enter this extension. Users prove note ownership in ZK to
-///         credit an AMM/Vault contract's escrow balance; ONLY the credited contract (`msg.sender` via
-///         `fort-vm` `call-contract`) may transfer escrow credit to another contract or open a shielded
-///         output claim disbursed back into unlinkable FRC-34 Merkle leaves.
+///         lock escrow for a `targetContract` bound to a unique `depositCommitment` (preventing
+///         front-running / surplus stealing between deposit and vault credit); ONLY the credited
+///         contract (`msg.sender` via `fort-vm` `call-contract`) may consume a deposit commitment,
+///         transfer escrow credit to another contract, or open a shielded output claim.
 interface IFRC34Escrow {
     function escrowBalance(tag32 contractAddr) external view returns (uint128);
+    function escrowDepositAmount(tag32 contractAddr, bytes32 depositCommitment) external view returns (uint128);
+    function consumeEscrowDeposit(bytes32 depositCommitment, uint128 amount) external returns (bool);
     function transferEscrow(tag32 toContract, uint128 amount) external returns (bool);
     function openEscrowClaim(bytes32 claimCommitment, uint128 amount) external returns (bool);
     function escrowClaimAmount(bytes32 claimCommitment) external view returns (uint128);

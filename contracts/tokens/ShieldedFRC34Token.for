@@ -31,11 +31,16 @@ contract ShieldedFRC34Token is IFRC34, IFRC34Escrow, IFRC165 {
 
     /// Contract-only escrow balances (keyed strictly by contract address, NEVER user wallets).
     mapping(tag32 => uint128) public escrowBalance;
+    /// Depositor-bound escrow receipts keyed by `(targetContract, depositCommitment)` so uncredited
+    /// escrow sitting in a vault can NEVER be front-run or claimed by another caller.
+    mapping(tag32 => mapping(bytes32 => uint128)) public escrowDepositAmount;
+    mapping(bytes32 => bool) private usedEscrowDeposits;
     /// 1-to-1 unique shielded disbursement claims opened by contracts with sufficient escrow.
     mapping(bytes32 => uint128) public escrowClaimAmount;
     mapping(bytes32 => bool) private usedEscrowClaims;
 
-    event ShieldedEscrowDeposited(tag32 indexed targetContract, bytes32 indexed nf0, bytes32 indexed nf1, bytes32 changeCm, uint128 amount, bytes32 auxHash, bytes encryptedNotes);
+    event ShieldedEscrowDeposited(tag32 indexed targetContract, bytes32 indexed depositCommitment, bytes32 indexed nf0, bytes32 nf1, bytes32 changeCm, uint128 amount, bytes32 auxHash, bytes encryptedNotes);
+    event EscrowDepositConsumed(tag32 indexed targetContract, bytes32 indexed depositCommitment, uint128 amount);
     event EscrowTransferred(tag32 indexed fromContract, tag32 indexed toContract, uint128 amount);
     event EscrowClaimOpened(tag32 indexed fromContract, bytes32 indexed claimCommitment, uint128 amount);
     event ShieldedEscrowClaimed(bytes32 indexed claimCommitment, bytes32 indexed claimNf, bytes32 outCm0, bytes32 outCm1, uint128 amount, bytes32 auxHash, bytes encryptedNotes);
@@ -385,8 +390,8 @@ contract ShieldedFRC34Token is IFRC34, IFRC34Escrow, IFRC165 {
     }
 
     /// @notice Permissionlessly locks `escrowAmount` from owned FRC-34 shielded notes into `targetContract`'s
-    ///         escrow balance (e.g., FortSwap ShieldedAssetVault or a V2/V3/V4 Pool) without revealing any
-    ///         user wallet address. Binds `targetHash == poseidon2(targetContract)` inside the STARK proof.
+    ///         escrow balance, cryptographically bound to a unique `depositCommitment` inside the STARK proof
+    ///         so ONLY the depositor (via ZK preimage or bound caller identity) can credit it in the Vault.
     shielded external function shieldedDepositToEscrow(
         private bytes32 spendSk,
         private bool active1,
@@ -409,6 +414,7 @@ contract ShieldedFRC34Token is IFRC34, IFRC34Escrow, IFRC165 {
         private uint128 valChange,
         tag32 targetContract,
         bytes32 targetHash,
+        bytes32 depositCommitment,
         bytes32 domainSep,
         bytes32 anchorRoot,
         bytes32 nf0,
@@ -443,12 +449,15 @@ contract ShieldedFRC34Token is IFRC34, IFRC34Escrow, IFRC165 {
             require(compNf0 != compNf1);
             require(valIn0 + valIn1 == valChange + escrowAmount);
             bind(targetHash);
+            bind(depositCommitment);
             bind(auxHash);
         }
 
         require(domainSeparator != bytes32(0) && domainSep == domainSeparator, "FRC34: domain mismatch");
         require(targetContract != tag32(0), "FRC34: zero target");
         require(targetHash == crypto.poseidon2(targetContract), "FRC34: targetHash mismatch");
+        require(depositCommitment != bytes32(0), "FRC34: zero depositCommitment");
+        require(!usedEscrowDeposits[depositCommitment], "FRC34: depositCommitment used");
         require(escrowAmount > 0, "FRC34: zero escrow");
         require(entries.isValidRoot(anchorRoot), "FRC34: unknown root");
         require(nf0 != nf1, "FRC34: duplicate nf");
@@ -459,9 +468,23 @@ contract ShieldedFRC34Token is IFRC34, IFRC34Escrow, IFRC165 {
         entries.nullify(nf1);
         seenCommitments[changeCm] = true;
         entries.insert(changeCm);
+        usedEscrowDeposits[depositCommitment] = true;
+        escrowDepositAmount[targetContract][depositCommitment] = escrowAmount;
         escrowBalance[targetContract] += escrowAmount;
         totalEscrowed += escrowAmount;
-        emit ShieldedEscrowDeposited(targetContract, nf0, nf1, changeCm, escrowAmount, auxHash, encryptedNotes);
+        emit ShieldedEscrowDeposited(targetContract, depositCommitment, nf0, nf1, changeCm, escrowAmount, auxHash, encryptedNotes);
+        return true;
+    }
+
+    /// @notice Consumes a depositor-bound escrow receipt owned by `msg.sender` (the credited Vault/AMM contract).
+    function consumeEscrowDeposit(bytes32 depositCommitment, uint128 amount) external returns (bool) {
+        require(depositCommitment != bytes32(0), "FRC34: zero depositCommitment");
+        require(amount > 0, "FRC34: zero amount");
+        tag32 targetContract = msg.sender;
+        uint128 deposited = escrowDepositAmount[targetContract][depositCommitment];
+        require(deposited > 0 && deposited == amount, "FRC34: invalid escrow deposit");
+        escrowDepositAmount[targetContract][depositCommitment] = 0;
+        emit EscrowDepositConsumed(targetContract, depositCommitment, amount);
         return true;
     }
 

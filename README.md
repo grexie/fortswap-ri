@@ -103,13 +103,30 @@ FortSwap supports **every pair combination** (`FRC-20 / FRC-20`, `FRC-20 / FRC-3
 
 ## Build & Test
 
-### 1. Compile All 11 Contracts (`forc`)
+### 1. Compile All 12 Contracts (`forc`)
 
 ```bash
 ./scripts/build.sh
 ```
 
 Verifies every `.solid` artifact is strictly `<= 65,536` bytes, integer-only, and outputs FIP-4 ABIs, V7 slot layouts, and pinned `FTL2DS01` ZK circuit manifests into `out/`.
+
+### Important Integration Notes for Fortitude Wallets & dApps
+
+- **`block.timestamp` is in milliseconds (`ms`):** All router deadlines (`deadlineMs`) and V2/V3 TWAP cumulative price timestamps use Fortitude's native millisecond epoch timestamp (`Date.now() + offsetMs`), NOT Ethereum seconds.
+- **Per-Contract Scoped Caller Tags (`Poseidon2-16(spend_sk, contract)`):** A wallet's `msg.sender` on `TokenA` differs from its `msg.sender` on `ShieldedAssetVault` and `FortSwapV2Router`. Do **not** call `approve(vault)` + `depositDirectToPool` directly from a wallet. Instead:
+  - Use **`FortSwapV2Router`** (`depositFRC20WithTagProof` for unmodified FRC-20 tokens, or `onFRC20Received` push via `IFRC20Push.transferAndCall`, or `depositFRC34Escrow`), which holds per-user backed credit and executes atomic front-run-safe `addLiquidity`, `removeLiquidity(..., toA, toB, deadlineMs)` (sending each token to its own per-token wallet tag via `FortSwapV2Pair.burnTo(to0, to1)`!), and `swapExactTokensForTokens` / `swapExactTokensToShieldedClaim`.
+  - Or call **`ShieldedAssetVault.shieldDepositFRC20WithTagProof`** / **`depositDirectToPoolFRC20WithTagProof`** / **`onFRC20Received`**.
+- **Depositor-Bound FRC-34 Escrow (Anti-Front-Running):** `ShieldedFRC34Token.shieldedDepositToEscrow` binds a unique `depositCommitment` inside its ZK-STARK proof (`escrowDepositAmount[targetContract][depositCommitment]`), and `ShieldedAssetVault` only credits escrow via `shieldDepositFRC34Escrow` (proving knowledge of `(depositSecret, depositNonce)`) or `depositDirectToPoolFRC34Escrow` (bound to `(pool, msg.sender, depositNonce)`). Uncredited FRC-34 escrow can never be claimed by third parties.
+- **Warning against two-step V2 Pair funding:** Never fund `FortSwapV2Pair` in one transaction and call `mint`/`swap` in a separate transaction — always route atomically through **`FortSwapV2Router`**.
+
+### Privacy Model & AMM Threat Model
+
+- **FRC-20 pairs are public by design:** Even when wrapped through `ShieldedAssetVault`, public FRC-20 balances mean token-side debits and vault-side credits can still be correlated by amount and timing. Use **FRC-34** tokens as the default experience when privacy is required.
+- **Shielded AMM metadata leakage:** Even on the fully note-in / note-out FRC-34 shielded path (where zero wallet addresses appear in calldata, storage, or events), constant-product / concentrated-liquidity AMMs inherently expose:
+  - **Trade size & direction** via public pool reserve deltas and tick updates.
+  - **Timing & fee metadata**, plus **small anonymity sets** in thin pools.
+  - Production dApps requiring stronger metadata resistance should pair FortSwap with **FIP-103 relayers/paymasters** (so fee payment does not link callers), padded/fixed-denomination trade sizes where practical, or per-block batch settlement.
 
 ### 2. Run Full `FortVm` + Real Plonky3 KoalaBear ZK-STARK End-to-End Suite
 

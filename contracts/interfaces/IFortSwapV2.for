@@ -20,6 +20,7 @@ interface IFortSwapV2Pair {
 
     function mint(tag32 to) external returns (uint256 liquidity);
     function burn(tag32 to) external returns (uint256 amount0, uint256 amount1);
+    function burnTo(tag32 to0, tag32 to1) external returns (uint256 amount0, uint256 amount1);
     function swap(uint256 amount0Out, uint256 amount1Out, tag32 to, bytes memory data) external;
     function swapToShieldedClaim(uint256 amount0Out, uint256 amount1Out, bytes32 claimCommitment0, bytes32 claimCommitment1) external;
     function sync() external;

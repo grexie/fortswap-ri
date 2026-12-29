@@ -23,6 +23,12 @@ interface IFortSwapVault {
     /// @notice Pool disburses `amount` of `asset` directly to a recipient tag (FRC-20) or escrow contract (FRC-34Escrow).
     function poolDisburseDirect(tag32 asset, tag32 recipient, uint128 amount) external returns (bool);
 
-    /// @notice Direct non-shielded deposit of FRC-20 or FRC-34Escrow credit into a target pool's vault balance.
+    /// @notice Direct non-shielded deposit of Native FORT or contract-owned FRC-20 into a target pool's vault balance.
     function depositDirectToPool(tag32 pool, tag32 asset, uint128 amount) external returns (bool);
+
+    /// @notice Depositor-bound direct pool funding from an FRC-34Escrow receipt (prevents escrow front-running).
+    function depositDirectToPoolFRC34Escrow(tag32 pool, tag32 asset, uint128 amount, bytes32 depositNonce) external returns (bool);
+
+    /// @notice Atomic push-deposit receiver for `IFRC20Push.transferAndCall` (solves per-contract scoped wallet tags).
+    function onFRC20Received(tag32 from, uint256 amount, bytes memory data) external returns (bytes4);
 }

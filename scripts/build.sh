@@ -44,6 +44,7 @@ build_contract "contracts/tokens/ShieldedFRC34Token.for"            "ShieldedFRC
 build_contract "contracts/core/ShieldedAssetVault.for"              "ShieldedAssetVault"                 1
 build_contract "contracts/v2/FortSwapV2Pair.for"                    "FortSwapV2Pair"                     1
 build_contract "contracts/v2/FortSwapV2Factory.for"                 "FortSwapV2Factory"                  0
+build_contract "contracts/v2/FortSwapV2Router.for"                  "FortSwapV2Router"                   1
 build_contract "contracts/v3/FortSwapV3Pool.for"                    "FortSwapV3Pool"                     0
 build_contract "contracts/v3/FortSwapV3Factory.for"                 "FortSwapV3Factory"                  0
 build_contract "contracts/v3/FortSwapV3ShieldedPositionManager.for" "FortSwapV3ShieldedPositionManager"  1
@@ -53,5 +54,5 @@ build_contract "contracts/v4/hooks/ShieldedDynamicFeeHook.for"      "ShieldedDyn
 build_contract "contracts/v4/FortSwapV4Router.for"                  "FortSwapV4Router"                   1
 
 echo ""
-echo "All 11 FortSwap RI contracts compiled cleanly (<= 65,536 B each):"
+echo "All 12 FortSwap RI contracts compiled cleanly (<= 65,536 B each):"
 ls -lh "$OUT_DIR"/*.solid
