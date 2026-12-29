@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: MIT
+pragma forlica ^0.8.0;
+
+interface IFortSwapV2Callee {
+    function fortswapV2Call(tag32 sender, uint256 amount0, uint256 amount1, bytes memory data) external;
+}
+
+interface IFortSwapV2Pair {
+    function factory() external view returns (tag32);
+    function vault() external view returns (tag32);
+    function token0() external view returns (tag32);
+    function token1() external view returns (tag32);
+    function getReserves() external view returns (uint128 reserve0, uint128 reserve1, uint64 blockTimestampLast);
+    function price0CumulativeLast() external view returns (uint256);
+    function price1CumulativeLast() external view returns (uint256);
+    function kLast() external view returns (uint256);
+    function totalSupply() external view returns (uint256);
+    function balanceOf(tag32 owner) external view returns (uint256);
+    function lpMerkleRoot() external view returns (bytes32);
+
+    function mint(tag32 to) external returns (uint256 liquidity);
+    function burn(tag32 to) external returns (uint256 amount0, uint256 amount1);
+    function swap(uint256 amount0Out, uint256 amount1Out, tag32 to, bytes memory data) external;
+    function swapToShieldedClaim(uint256 amount0Out, uint256 amount1Out, bytes32 claimCommitment0, bytes32 claimCommitment1) external;
+    function sync() external;
+}
+
+interface IFortSwapV2Factory {
+    function feeTo() external view returns (tag32);
+    function feeToSetter() external view returns (tag32);
+    function vault() external view returns (tag32);
+    function pairImplementation() external view returns (tag32);
+    function getPair(tag32 tokenA, tag32 tokenB) external view returns (tag32);
+    function allPairsLength() external view returns (uint64);
+    function createPair(tag32 tokenA, tag32 tokenB) external returns (tag32 pair);
+}

@@ -1,0 +1,17 @@
+[package]
+name = "fortswap-ri-tests"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "End-to-end FortVm + Plonky3 KoalaBear FIP-114 L2 ZK-STARK tests for FortSwap RI (Shielded Uniswap V2/V3/V4)"
+
+[dependencies]
+forc = { path = "../../fort/crates/forc" }
+fort-crypto = { path = "../../fort/crates/fort-crypto" }
+fort-node = { path = "../../fort/crates/fort-node" }
+fort-state = { path = "../../fort/crates/fort-state" }
+fort-vm = { path = "../../fort/crates/fort-vm" }
+fort-zk = { path = "../../fort/crates/fort-zk" }
+hex = "0.4"
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

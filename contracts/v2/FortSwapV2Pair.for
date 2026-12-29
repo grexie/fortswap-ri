@@ -1,0 +1,523 @@
+// SPDX-License-Identifier: MIT
+pragma forlica ^0.8.0;
+
+import "../interfaces/IFRC165.for";
+import "../interfaces/IFortSwapVault.for";
+import "../interfaces/IFortSwapV2.for";
+import "../libraries/FixedPointMath.for";
+
+/// @title FortSwapV2Pair — Shielded Uniswap V2 Constant-Product AMM for Any FRC-20 / FRC-34 Pair
+/// @notice Faithful integer-only Uniswap V2 core (x * y = k, 0.30% LP fee, optional 1/6th protocol fee,
+///         MINIMUM_LIQUIDITY = 1000, UQ112x112 TWAP cumulative price oracles, flash swaps) upgraded with:
+///         1. Universal settlement via `ShieldedAssetVault` (supports FRC-20, FRC-34Escrow, Legacy FRC-34, & Native FORT).
+///         2. Native FIP-114 Level 2 Shielded LP Merkle Tree (`lpNotes`) for private LP mint/transfer/burn.
+///         3. `swapToShieldedClaim` emitting exact swap proceeds into unlinkable shielded claims.
+contract FortSwapV2Pair is IFortSwapV2Pair, IFRC165 {
+    uint256 public constant MINIMUM_LIQUIDITY = 1000;
+    uint256 private constant Q112 = 0x10000000000000000000000000000;
+
+    tag32 public factory;
+    tag32 public vault;
+    tag32 public token0;
+    tag32 public token1;
+    bytes32 public domainSeparator;
+
+    uint128 private reserve0;
+    uint128 private reserve1;
+    uint64 private blockTimestampLast;
+
+    uint256 public price0CumulativeLast;
+    uint256 public price1CumulativeLast;
+    uint256 public kLast;
+
+    uint256 public totalSupply;
+    mapping(tag32 => uint256) public balanceOf;
+    mapping(tag32 => mapping(tag32 => uint256)) public allowance;
+
+    /// Depth-20 KoalaBear Poseidon2 shielded LP note tree (`DOM_FS_LP_V2 = 0x46545303`).
+    shielded mapping(bytes32 => uint128) private lpNotes;
+    mapping(bytes32 => bool) private seenLpNotes;
+
+    uint8 private unlocked;
+
+    event Mint(tag32 indexed sender, uint256 amount0, uint256 amount1, uint256 liquidity);
+    event ShieldedMintLP(bytes32 outCm0, bytes32 outCm1, uint128 liquidity, uint256 amount0, uint256 amount1, bytes32 auxHash, bytes encryptedNotes);
+    event ShieldedTransferLP(bytes32 indexed nf0, bytes32 indexed nf1, bytes32 outCm0, bytes32 outCm1, bytes32 auxHash, bytes encryptedNotes);
+    event Burn(tag32 indexed sender, uint256 amount0, uint256 amount1, tag32 indexed to);
+    event ShieldedBurnLP(bytes32 indexed nf0, bytes32 indexed nf1, bytes32 changeCm, uint128 liquidityBurned, uint256 amount0, uint256 amount1, bytes32 claimCommitment0, bytes32 claimCommitment1, bytes32 auxHash, bytes encryptedNotes);
+    event Swap(tag32 indexed sender, uint256 amount0In, uint256 amount1In, uint256 amount0Out, uint256 amount1Out, tag32 indexed to);
+    event ShieldedSwap(uint256 amount0In, uint256 amount1In, uint256 amount0Out, uint256 amount1Out, bytes32 claimCommitment0, bytes32 claimCommitment1);
+    event Sync(uint128 reserve0, uint128 reserve1);
+    event Transfer(tag32 indexed from, tag32 indexed to, uint256 value);
+    event Approval(tag32 indexed owner, tag32 indexed spender, uint256 value);
+
+    modifier lock() {
+        require(unlocked == 1, "V2: LOCKED");
+        unlocked = 0;
+        _;
+        unlocked = 1;
+    }
+
+    constructor(tag32 _vault, tag32 _token0, tag32 _token1, uint64 _chainId) {
+        factory = msg.sender;
+        vault = _vault;
+        token0 = _token0;
+        token1 = _token1;
+        unlocked = 1;
+        if (_chainId > 0) {
+            domainSeparator = crypto.poseidon2Compress(
+                crypto.poseidon2(this.address),
+                crypto.poseidon2(_chainId)
+            );
+        }
+    }
+
+    function getReserves() external view returns (uint128 _reserve0, uint128 _reserve1, uint64 _blockTimestampLast) {
+        return (reserve0, reserve1, blockTimestampLast);
+    }
+
+    function lpMerkleRoot() external view returns (bytes32) {
+        return lpNotes.root();
+    }
+
+    function lpNextLeafIndex() external view returns (uint64) {
+        return lpNotes.nextIndex();
+    }
+
+    function isValidLpRoot(bytes32 root) external view returns (bool) {
+        return lpNotes.isValidRoot(root);
+    }
+
+    function isLpNullified(bytes32 nf) external view returns (bool) {
+        return lpNotes.isNullified(nf);
+    }
+
+    function approve(tag32 spender, uint256 value) external returns (bool) {
+        allowance[msg.sender][spender] = value;
+        emit Approval(msg.sender, spender, value);
+        return true;
+    }
+
+    function transfer(tag32 to, uint256 value) external returns (bool) {
+        require(balanceOf[msg.sender] >= value, "V2: insufficient LP");
+        balanceOf[msg.sender] -= value;
+        balanceOf[to] += value;
+        emit Transfer(msg.sender, to, value);
+        return true;
+    }
+
+    function transferFrom(tag32 from, tag32 to, uint256 value) external returns (bool) {
+        require(allowance[from][msg.sender] >= value, "V2: insufficient allowance");
+        require(balanceOf[from] >= value, "V2: insufficient LP");
+        allowance[from][msg.sender] -= value;
+        balanceOf[from] -= value;
+        balanceOf[to] += value;
+        emit Transfer(from, to, value);
+        return true;
+    }
+
+    function _update(uint256 balance0, uint256 balance1, uint128 _reserve0, uint128 _reserve1) internal {
+        require(balance0 <= uint256(type(uint128).max) && balance1 <= uint256(type(uint128).max), "V2: OVERFLOW");
+        uint64 ts = block.timestamp;
+        if (ts > blockTimestampLast && _reserve0 != 0 && _reserve1 != 0) {
+            uint256 timeElapsed = uint256(ts - blockTimestampLast);
+            unchecked {
+                price0CumulativeLast += FixedPointMath.mulDiv(uint256(_reserve1), Q112, uint256(_reserve0)) * timeElapsed;
+                price1CumulativeLast += FixedPointMath.mulDiv(uint256(_reserve0), Q112, uint256(_reserve1)) * timeElapsed;
+            }
+        }
+        reserve0 = uint128(balance0);
+        reserve1 = uint128(balance1);
+        blockTimestampLast = ts;
+        emit Sync(reserve0, reserve1);
+    }
+
+    function _mintFee(uint128 _reserve0, uint128 _reserve1) internal returns (bool feeOn) {
+        tag32 feeTo = IFortSwapV2Factory(factory).feeTo();
+        feeOn = feeTo != tag32(0);
+        uint256 _kLast = kLast;
+        if (feeOn) {
+            if (_kLast != 0) {
+                uint256 rootK = FixedPointMath.sqrt(uint256(_reserve0) * uint256(_reserve1));
+                uint256 rootKLast = FixedPointMath.sqrt(_kLast);
+                if (rootK > rootKLast) {
+                    uint256 numerator = totalSupply * (rootK - rootKLast);
+                    uint256 denominator = rootK * 5 + rootKLast;
+                    uint256 liquidity = numerator / denominator;
+                    if (liquidity > 0) {
+                        totalSupply += liquidity;
+                        balanceOf[feeTo] += liquidity;
+                        emit Transfer(tag32(0), feeTo, liquidity);
+                    }
+                }
+            }
+        } else if (_kLast != 0) {
+            kLast = 0;
+        }
+    }
+
+    function _computeMintLiquidity(uint256 amount0, uint256 amount1, uint128 _r0, uint128 _r1) internal returns (uint256 liquidity) {
+        if (totalSupply == 0) {
+            uint256 root = FixedPointMath.sqrt(amount0 * amount1);
+            require(root > MINIMUM_LIQUIDITY, "V2: INSUFFICIENT_INITIAL_LIQUIDITY");
+            liquidity = root - MINIMUM_LIQUIDITY;
+            totalSupply += MINIMUM_LIQUIDITY;
+            balanceOf[tag32(0)] += MINIMUM_LIQUIDITY;
+        } else {
+            liquidity = FixedPointMath.min(
+                (amount0 * totalSupply) / uint256(_r0),
+                (amount1 * totalSupply) / uint256(_r1)
+            );
+        }
+        require(liquidity > 0, "V2: INSUFFICIENT_LIQUIDITY_MINTED");
+    }
+
+    /// @notice Standard Uniswap V2 public LP mint using newly credited Vault balances.
+    function mint(tag32 to) external lock returns (uint256 liquidity) {
+        require(to != tag32(0), "V2: zero to");
+        uint128 _r0 = reserve0;
+        uint128 _r1 = reserve1;
+        uint256 bal0 = uint256(IFortSwapVault(vault).poolBalance(this.address, token0));
+        uint256 bal1 = uint256(IFortSwapVault(vault).poolBalance(this.address, token1));
+        uint256 amount0 = bal0 - uint256(_r0);
+        uint256 amount1 = bal1 - uint256(_r1);
+
+        bool feeOn = _mintFee(_r0, _r1);
+        liquidity = _computeMintLiquidity(amount0, amount1, _r0, _r1);
+        totalSupply += liquidity;
+        balanceOf[to] += liquidity;
+        emit Transfer(tag32(0), to, liquidity);
+
+        _update(bal0, bal1, _r0, _r1);
+        if (feeOn) {
+            kLast = uint256(reserve0) * uint256(reserve1);
+        }
+        emit Mint(msg.sender, amount0, amount1, liquidity);
+    }
+
+    /// @notice FIP-114 Level 2 Shielded LP Mint: mints newly earned LP shares directly into private
+    ///         KoalaBear Poseidon2 Merkle leaves (`lpNotes`) without revealing the LP's wallet address.
+    ///         Slippage-protected: `minLiquidity <= mintedLiquidity <= actualLiquidity`.
+    shielded external function shieldedMintLP(
+        private bytes32 outStealth0,
+        private bytes32 outBlind0,
+        private uint128 valOut0,
+        private bytes32 outStealth1,
+        private bytes32 outBlind1,
+        private uint128 valOut1,
+        bytes32 domainSep,
+        uint128 mintedLiquidity,
+        uint128 minLiquidity,
+        bytes32 outCm0,
+        bytes32 outCm1,
+        bytes32 auxHash,
+        bytes memory encryptedNotes,
+        bytes memory zkProof
+    ) returns (uint128) {
+        circuit {
+            require(poseidon2(0x46545303, domainSep, outStealth0, valOut0, outBlind0) == outCm0);
+            require(poseidon2(0x46545303, domainSep, outStealth1, valOut1, outBlind1) == outCm1);
+            require(mintedLiquidity == valOut0 + valOut1);
+            bind(minLiquidity);
+            bind(auxHash);
+        }
+
+        require(unlocked == 1, "V2: LOCKED");
+        unlocked = 0;
+        require(domainSeparator != bytes32(0) && domainSep == domainSeparator, "V2: domain mismatch");
+        require(mintedLiquidity > 0 && mintedLiquidity >= minLiquidity, "V2: slippage");
+        require(outCm0 != outCm1, "V2: duplicate lp out");
+        require(!seenLpNotes[outCm0] && !seenLpNotes[outCm1], "V2: seen lp note");
+        require(auxHash == crypto.poseidon2(encryptedNotes), "V2: auxHash mismatch");
+
+        uint128 _r0 = reserve0;
+        uint128 _r1 = reserve1;
+        uint256 bal0 = uint256(IFortSwapVault(vault).poolBalance(this.address, token0));
+        uint256 bal1 = uint256(IFortSwapVault(vault).poolBalance(this.address, token1));
+        uint256 amount0 = bal0 - uint256(_r0);
+        uint256 amount1 = bal1 - uint256(_r1);
+
+        bool feeOn = _mintFee(_r0, _r1);
+        uint256 actualLiquidity = _computeMintLiquidity(amount0, amount1, _r0, _r1);
+        require(uint256(mintedLiquidity) <= actualLiquidity, "V2: minted exceeds actual");
+
+        totalSupply += uint256(mintedLiquidity);
+        seenLpNotes[outCm0] = true;
+        seenLpNotes[outCm1] = true;
+        lpNotes.insert(outCm0);
+        lpNotes.insert(outCm1);
+
+        _update(bal0, bal1, _r0, _r1);
+        if (feeOn) {
+            kLast = uint256(reserve0) * uint256(reserve1);
+        }
+        emit ShieldedMintLP(outCm0, outCm1, mintedLiquidity, amount0, amount1, auxHash, encryptedNotes);
+        unlocked = 1;
+        return mintedLiquidity;
+    }
+
+    /// @notice Private 2-in / 2-out shielded LP token transfer inside `lpNotes` (zero wallet addresses).
+    shielded external function shieldedTransferLP(
+        private bytes32 spendSk,
+        private bool active1,
+        private bytes32 tweak0,
+        private bytes32 blind0,
+        private uint128 valIn0,
+        private merkle20 path0,
+        private bytes32 tweak1,
+        private bytes32 blind1,
+        private uint128 valIn1,
+        private merkle20 path1,
+        private bytes32 outStealth0,
+        private bytes32 outBlind0,
+        private uint128 valOut0,
+        private bytes32 outStealth1,
+        private bytes32 outBlind1,
+        private uint128 valOut1,
+        bytes32 domainSep,
+        bytes32 anchorRoot,
+        bytes32 nf0,
+        bytes32 nf1,
+        bytes32 outCm0,
+        bytes32 outCm1,
+        bytes32 auxHash,
+        bytes memory encryptedNotes,
+        bytes memory zkProof
+    ) returns (bool) {
+        circuit {
+            require_zero_if_inactive(active1, valIn1);
+            bytes32 ownerPk = poseidon2(DOM_SPEND_PK, spendSk);
+
+            bytes32 stealth0 = poseidon2(DOM_FRC34_OWNER, ownerPk, tweak0);
+            bytes32 cm0 = poseidon2(0x46545303, domainSep, stealth0, valIn0, blind0);
+            bytes32 compNf0 = poseidon2(0x46545302, domainSep, spendSk, cm0);
+            require(compNf0 == nf0);
+            require(merkleRoot(cm0, path0) == anchorRoot);
+
+            bytes32 stealth1 = poseidon2(DOM_FRC34_OWNER, ownerPk, tweak1);
+            bytes32 cm1 = poseidon2(0x46545303, domainSep, stealth1, valIn1, blind1);
+            bytes32 compNf1 = poseidon2(0x46545302, domainSep, spendSk, cm1);
+            require(compNf1 == nf1);
+            require_if(active1, merkleRoot(cm1, path1) == anchorRoot);
+
+            require(poseidon2(0x46545303, domainSep, outStealth0, valOut0, outBlind0) == outCm0);
+            require(poseidon2(0x46545303, domainSep, outStealth1, valOut1, outBlind1) == outCm1);
+            require(compNf0 != compNf1);
+            require(valIn0 + valIn1 == valOut0 + valOut1);
+            bind(auxHash);
+        }
+
+        require(domainSeparator != bytes32(0) && domainSep == domainSeparator, "V2: domain mismatch");
+        require(lpNotes.isValidRoot(anchorRoot), "V2: unknown lp root");
+        require(nf0 != nf1, "V2: duplicate nf");
+        require(outCm0 != outCm1, "V2: duplicate output");
+        require(!seenLpNotes[outCm0] && !seenLpNotes[outCm1], "V2: seen lp note");
+        require(auxHash == crypto.poseidon2(encryptedNotes), "V2: auxHash mismatch");
+
+        lpNotes.nullify(nf0);
+        lpNotes.nullify(nf1);
+        seenLpNotes[outCm0] = true;
+        seenLpNotes[outCm1] = true;
+        lpNotes.insert(outCm0);
+        lpNotes.insert(outCm1);
+        emit ShieldedTransferLP(nf0, nf1, outCm0, outCm1, auxHash, encryptedNotes);
+        return true;
+    }
+
+    /// @notice Standard Uniswap V2 public LP burn returning proportional token0 & token1 directly via Vault.
+    function burn(tag32 to) external lock returns (uint256 amount0, uint256 amount1) {
+        require(to != tag32(0), "V2: zero to");
+        uint128 _r0 = reserve0;
+        uint128 _r1 = reserve1;
+        uint256 bal0 = uint256(IFortSwapVault(vault).poolBalance(this.address, token0));
+        uint256 bal1 = uint256(IFortSwapVault(vault).poolBalance(this.address, token1));
+        uint256 liquidity = balanceOf[this.address];
+        require(liquidity > 0, "V2: zero burn");
+
+        bool feeOn = _mintFee(_r0, _r1);
+        uint256 _totalSupply = totalSupply;
+        amount0 = (liquidity * bal0) / _totalSupply;
+        amount1 = (liquidity * bal1) / _totalSupply;
+        require(amount0 > 0 && amount1 > 0, "V2: INSUFFICIENT_LIQUIDITY_BURNED");
+
+        balanceOf[this.address] -= liquidity;
+        totalSupply -= liquidity;
+        emit Transfer(this.address, tag32(0), liquidity);
+
+        require(IFortSwapVault(vault).poolDisburseDirect(token0, to, uint128(amount0)), "V2: disburse0 failed");
+        require(IFortSwapVault(vault).poolDisburseDirect(token1, to, uint128(amount1)), "V2: disburse1 failed");
+
+        uint256 newBal0 = uint256(IFortSwapVault(vault).poolBalance(this.address, token0));
+        uint256 newBal1 = uint256(IFortSwapVault(vault).poolBalance(this.address, token1));
+        _update(newBal0, newBal1, _r0, _r1);
+        if (feeOn) {
+            kLast = uint256(reserve0) * uint256(reserve1);
+        }
+        emit Burn(msg.sender, amount0, amount1, to);
+    }
+
+    /// @notice FIP-114 Level 2 Shielded LP Burn: STARK-proves ownership of shielded LP shares, returns
+    ///         shielded change, and disburses exact proportional `(amount0, amount1)` to fresh unlinkable
+    ///         shielded claims (`claimCommitment0`, `claimCommitment1`) in `ShieldedAssetVault`.
+    shielded external function shieldedBurnLP(
+        private bytes32 spendSk,
+        private bool active1,
+        private bytes32 tweak0,
+        private bytes32 blind0,
+        private uint128 valIn0,
+        private merkle20 path0,
+        private bytes32 tweak1,
+        private bytes32 blind1,
+        private uint128 valIn1,
+        private merkle20 path1,
+        private bytes32 changeStealth,
+        private bytes32 changeBlind,
+        private uint128 valChange,
+        bytes32 domainSep,
+        bytes32 anchorRoot,
+        bytes32 nf0,
+        bytes32 nf1,
+        bytes32 changeCm,
+        uint128 liquidityToBurn,
+        bytes32 claimCommitment0,
+        bytes32 claimCommitment1,
+        bytes32 auxHash,
+        bytes memory encryptedNotes,
+        bytes memory zkProof
+    ) returns (uint256 amount0, uint256 amount1) {
+        circuit {
+            require_zero_if_inactive(active1, valIn1);
+            bytes32 ownerPk = poseidon2(DOM_SPEND_PK, spendSk);
+
+            bytes32 stealth0 = poseidon2(DOM_FRC34_OWNER, ownerPk, tweak0);
+            bytes32 cm0 = poseidon2(0x46545303, domainSep, stealth0, valIn0, blind0);
+            bytes32 compNf0 = poseidon2(0x46545302, domainSep, spendSk, cm0);
+            require(compNf0 == nf0);
+            require(merkleRoot(cm0, path0) == anchorRoot);
+
+            bytes32 stealth1 = poseidon2(DOM_FRC34_OWNER, ownerPk, tweak1);
+            bytes32 cm1 = poseidon2(0x46545303, domainSep, stealth1, valIn1, blind1);
+            bytes32 compNf1 = poseidon2(0x46545302, domainSep, spendSk, cm1);
+            require(compNf1 == nf1);
+            require_if(active1, merkleRoot(cm1, path1) == anchorRoot);
+
+            require(poseidon2(0x46545303, domainSep, changeStealth, valChange, changeBlind) == changeCm);
+            require(compNf0 != compNf1);
+            require(valIn0 + valIn1 == valChange + liquidityToBurn);
+            bind(claimCommitment0);
+            bind(claimCommitment1);
+            bind(auxHash);
+        }
+
+        require(unlocked == 1, "V2: LOCKED");
+        unlocked = 0;
+        require(domainSeparator != bytes32(0) && domainSep == domainSeparator, "V2: domain mismatch");
+        require(liquidityToBurn > 0, "V2: zero burn");
+        require(claimCommitment0 != bytes32(0) && claimCommitment1 != bytes32(0) && claimCommitment0 != claimCommitment1, "V2: invalid claims");
+        require(lpNotes.isValidRoot(anchorRoot), "V2: unknown lp root");
+        require(nf0 != nf1, "V2: duplicate nf");
+        require(!seenLpNotes[changeCm], "V2: seen lp note");
+        require(auxHash == crypto.poseidon2(encryptedNotes), "V2: auxHash mismatch");
+
+        uint128 _r0 = reserve0;
+        uint128 _r1 = reserve1;
+        uint256 bal0 = uint256(IFortSwapVault(vault).poolBalance(this.address, token0));
+        uint256 bal1 = uint256(IFortSwapVault(vault).poolBalance(this.address, token1));
+
+        bool feeOn = _mintFee(_r0, _r1);
+        uint256 _totalSupply = totalSupply;
+        amount0 = (uint256(liquidityToBurn) * bal0) / _totalSupply;
+        amount1 = (uint256(liquidityToBurn) * bal1) / _totalSupply;
+        require(amount0 > 0 && amount1 > 0, "V2: INSUFFICIENT_LIQUIDITY_BURNED");
+
+        lpNotes.nullify(nf0);
+        lpNotes.nullify(nf1);
+        seenLpNotes[changeCm] = true;
+        lpNotes.insert(changeCm);
+        totalSupply -= uint256(liquidityToBurn);
+
+        require(IFortSwapVault(vault).poolEmitShieldedClaim(token0, claimCommitment0, uint128(amount0)), "V2: claim0 failed");
+        require(IFortSwapVault(vault).poolEmitShieldedClaim(token1, claimCommitment1, uint128(amount1)), "V2: claim1 failed");
+
+        uint256 newBal0 = uint256(IFortSwapVault(vault).poolBalance(this.address, token0));
+        uint256 newBal1 = uint256(IFortSwapVault(vault).poolBalance(this.address, token1));
+        _update(newBal0, newBal1, _r0, _r1);
+        if (feeOn) {
+            kLast = uint256(reserve0) * uint256(reserve1);
+        }
+        emit ShieldedBurnLP(nf0, nf1, changeCm, liquidityToBurn, amount0, amount1, claimCommitment0, claimCommitment1, auxHash, encryptedNotes);
+        unlocked = 1;
+    }
+
+    /// @notice Standard Uniswap V2 swap (including flash swaps via IFortSwapV2Callee) enforcing 0.30% k-invariant.
+    function swap(uint256 amount0Out, uint256 amount1Out, tag32 to, bytes memory data) external lock {
+        require(amount0Out > 0 || amount1Out > 0, "V2: INSUFFICIENT_OUTPUT_AMOUNT");
+        uint128 _r0 = reserve0;
+        uint128 _r1 = reserve1;
+        require(amount0Out < uint256(_r0) && amount1Out < uint256(_r1), "V2: INSUFFICIENT_LIQUIDITY");
+        require(to != token0 && to != token1 && to != tag32(0), "V2: INVALID_TO");
+
+        if (amount0Out > 0) {
+            require(IFortSwapVault(vault).poolDisburseDirect(token0, to, uint128(amount0Out)), "V2: out0 failed");
+        }
+        if (amount1Out > 0) {
+            require(IFortSwapVault(vault).poolDisburseDirect(token1, to, uint128(amount1Out)), "V2: out1 failed");
+        }
+        if (data.length > 0) {
+            IFortSwapV2Callee(to).fortswapV2Call(msg.sender, amount0Out, amount1Out, data);
+        }
+
+        uint256 bal0 = uint256(IFortSwapVault(vault).poolBalance(this.address, token0));
+        uint256 bal1 = uint256(IFortSwapVault(vault).poolBalance(this.address, token1));
+        uint256 amount0In = bal0 > uint256(_r0) - amount0Out ? bal0 - (uint256(_r0) - amount0Out) : 0;
+        uint256 amount1In = bal1 > uint256(_r1) - amount1Out ? bal1 - (uint256(_r1) - amount1Out) : 0;
+        require(amount0In > 0 || amount1In > 0, "V2: INSUFFICIENT_INPUT_AMOUNT");
+
+        uint256 bal0Adj = bal0 * 1000 - amount0In * 3;
+        uint256 bal1Adj = bal1 * 1000 - amount1In * 3;
+        require(bal0Adj * bal1Adj >= uint256(_r0) * uint256(_r1) * 1000000, "V2: K");
+
+        _update(bal0, bal1, _r0, _r1);
+        emit Swap(msg.sender, amount0In, amount1In, amount0Out, amount1Out, to);
+    }
+
+    /// @notice Shielded Uniswap V2 swap: consumes input credited via `ShieldedAssetVault.shieldedFundPool`
+    ///         and emits exact swap proceeds into unlinkable shielded claim commitments (zero wallet addresses).
+    function swapToShieldedClaim(
+        uint256 amount0Out,
+        uint256 amount1Out,
+        bytes32 claimCommitment0,
+        bytes32 claimCommitment1
+    ) external lock {
+        require(amount0Out > 0 || amount1Out > 0, "V2: INSUFFICIENT_OUTPUT_AMOUNT");
+        uint128 _r0 = reserve0;
+        uint128 _r1 = reserve1;
+        require(amount0Out < uint256(_r0) && amount1Out < uint256(_r1), "V2: INSUFFICIENT_LIQUIDITY");
+
+        if (amount0Out > 0) {
+            require(IFortSwapVault(vault).poolEmitShieldedClaim(token0, claimCommitment0, uint128(amount0Out)), "V2: claim0 failed");
+        }
+        if (amount1Out > 0) {
+            require(IFortSwapVault(vault).poolEmitShieldedClaim(token1, claimCommitment1, uint128(amount1Out)), "V2: claim1 failed");
+        }
+
+        uint256 bal0 = uint256(IFortSwapVault(vault).poolBalance(this.address, token0));
+        uint256 bal1 = uint256(IFortSwapVault(vault).poolBalance(this.address, token1));
+        uint256 amount0In = bal0 > uint256(_r0) - amount0Out ? bal0 - (uint256(_r0) - amount0Out) : 0;
+        uint256 amount1In = bal1 > uint256(_r1) - amount1Out ? bal1 - (uint256(_r1) - amount1Out) : 0;
+        require(amount0In > 0 || amount1In > 0, "V2: INSUFFICIENT_INPUT_AMOUNT");
+
+        uint256 bal0Adj = bal0 * 1000 - amount0In * 3;
+        uint256 bal1Adj = bal1 * 1000 - amount1In * 3;
+        require(bal0Adj * bal1Adj >= uint256(_r0) * uint256(_r1) * 1000000, "V2: K");
+
+        _update(bal0, bal1, _r0, _r1);
+        emit ShieldedSwap(amount0In, amount1In, amount0Out, amount1Out, claimCommitment0, claimCommitment1);
+    }
+
+    function sync() external lock {
+        uint256 bal0 = uint256(IFortSwapVault(vault).poolBalance(this.address, token0));
+        uint256 bal1 = uint256(IFortSwapVault(vault).poolBalance(this.address, token1));
+        _update(bal0, bal1, reserve0, reserve1);
+    }
+}

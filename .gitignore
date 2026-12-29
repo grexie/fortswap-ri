@@ -1,0 +1,10 @@
+out/
+target/
+tests/target/
+*.wasm
+*.solid
+.DS_Store
+.env
+*.secret
+*.key
+wallet*.json

@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: MIT
+pragma forlica ^0.8.0;
+
+/// @title IUnlockCallback — Uniswap V4 Flash Accounting Unlock Callback
+interface IUnlockCallback {
+    function unlockCallback(bytes memory data) external returns (bytes memory);
+}
+
+/// @title IHooks — Uniswap V4 Pool Lifecycle Hooks (with Dynamic LP Fee Override)
+interface IHooks {
+    /// @notice Bitmask of active hook callbacks:
+    ///   bit 0: beforeInitialize, bit 1: afterInitialize,
+    ///   bit 2: beforeAddLiquidity, bit 3: afterAddLiquidity,
+    ///   bit 4: beforeRemoveLiquidity, bit 5: afterRemoveLiquidity,
+    ///   bit 6: beforeSwap, bit 7: afterSwap,
+    ///   bit 8: beforeDonate, bit 9: afterDonate
+    function getHookPermissions() external view returns (uint16);
+
+    function beforeInitialize(tag32 sender, bytes32 poolId, uint256 sqrtPriceX96) external returns (bytes4);
+    function afterInitialize(tag32 sender, bytes32 poolId, uint256 sqrtPriceX96, int32 tick) external returns (bytes4);
+    function beforeAddLiquidity(tag32 sender, bytes32 poolId, int32 tickLower, int32 tickUpper, int128 liquidityDelta, bytes memory hookData) external returns (bytes4);
+    function afterAddLiquidity(tag32 sender, bytes32 poolId, int32 tickLower, int32 tickUpper, int128 liquidityDelta, int256 delta0, int256 delta1, bytes memory hookData) external returns (bytes4);
+    function beforeRemoveLiquidity(tag32 sender, bytes32 poolId, int32 tickLower, int32 tickUpper, int128 liquidityDelta, bytes memory hookData) external returns (bytes4);
+    function afterRemoveLiquidity(tag32 sender, bytes32 poolId, int32 tickLower, int32 tickUpper, int128 liquidityDelta, int256 delta0, int256 delta1, bytes memory hookData) external returns (bytes4);
+    /// @notice Returns (selector, lpFeeOverride). Set bit 23 (`0x800000`) on lpFeeOverride to override pool fee for this swap.
+    function beforeSwap(tag32 sender, bytes32 poolId, bool zeroForOne, int256 amountSpecified, uint256 sqrtPriceLimitX96, bytes memory hookData) external returns (bytes4, uint32);
+    function afterSwap(tag32 sender, bytes32 poolId, bool zeroForOne, int256 amountSpecified, int256 delta0, int256 delta1, bytes memory hookData) external returns (bytes4);
+    function beforeDonate(tag32 sender, bytes32 poolId, uint256 amount0, uint256 amount1, bytes memory hookData) external returns (bytes4);
+    function afterDonate(tag32 sender, bytes32 poolId, uint256 amount0, uint256 amount1, bytes memory hookData) external returns (bytes4);
+}
+
+/// @title IFortSwapV4PoolManager — Shielded Uniswap V4 Singleton PoolManager Interface
+interface IFortSwapV4PoolManager {
+    function vault() external view returns (tag32);
+    function computePoolId(tag32 currency0, tag32 currency1, uint32 fee, int32 tickSpacing, tag32 hooks) external pure returns (bytes32);
+    function getSlot0(bytes32 poolId) external view returns (uint256 sqrtPriceX96, int32 tick, uint32 protocolFee, uint32 lpFee);
+    function getLiquidity(bytes32 poolId) external view returns (uint128);
+    function currencyDelta(tag32 currency) external view returns (int256);
+    function claimBalance(tag32 owner, tag32 currency) external view returns (uint256);
+
+    function initialize(tag32 currency0, tag32 currency1, uint32 fee, int32 tickSpacing, tag32 hooks, uint256 sqrtPriceX96) external returns (bytes32 poolId, int32 tick);
+    function unlock(bytes memory data) external returns (bytes memory);
+    function modifyLiquidity(bytes32 poolId, bytes32 positionSalt, int32 tickLower, int32 tickUpper, int128 liquidityDelta, bytes memory hookData) external returns (int256 delta0, int256 delta1);
+    function swap(bytes32 poolId, bool zeroForOne, int256 amountSpecified, uint256 sqrtPriceLimitX96, bytes memory hookData) external returns (int256 delta0, int256 delta1);
+    function donate(bytes32 poolId, uint256 amount0, uint256 amount1, bytes memory hookData) external returns (int256 delta0, int256 delta1);
+    function sync(tag32 currency) external;
+    function settle(tag32 currency) external returns (uint256 paid);
+    function take(tag32 currency, tag32 to, uint256 amount) external;
+    function takeToShieldedClaim(tag32 currency, bytes32 claimCommitment, uint256 amount) external;
+    function mintClaim(tag32 to, tag32 currency, uint256 amount) external;
+    function burnClaim(tag32 from, tag32 currency, uint256 amount) external;
+}
