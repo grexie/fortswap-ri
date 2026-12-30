@@ -1,8 +1,8 @@
 # FortSwap RI — Shielded Uniswap V2 / V3 / V4 Reference Implementation for Fortitude
 
-**FortSwap RI** is the canonical open-source reference implementation of **Shielded Uniswap V2, V3, and V4** written in **Forlica (`.for`)** for the **Fortitude (`FORT`)** deterministic integer-only Solid Wasm blockchain (`wasm32-wasip2`, Protocol V14 / `v0.8.7`).
+**FortSwap RI** is the canonical open-source reference implementation of **Shielded Uniswap V2, V3, and V4** written in **Forlica (`.for`)** for the **Fortitude (`FORT`)** deterministic integer-only Solid Wasm blockchain (`wasm32-wasip2`, Protocol V16 / `v0.8.9`).
 
-Every contract compiles cleanly via `forc >= 0.8.7 --storage slots` to **`<= 65,536` bytes (`64 KiB`)** with **zero floating-point opcodes**, **post-quantum Plonky3 KoalaBear + Poseidon2-16 `FIP-114` Level 2 ZK-STARKs**, **`FORTCLN1` factory cloning**, and universal settlement across **any `FRC-20`, `FRC-34`, or wrapped native `FORT` (`WFORT`, `FIP-115`) pair**.
+Every contract compiles cleanly via `forc >= 0.8.9 --storage slots` to **`<= 65,536` bytes (`64 KiB`)** with **zero floating-point opcodes**, **post-quantum Plonky3 KoalaBear + Poseidon2-16 `FIP-114` Level 2 ZK-STARKs**, **`FORTCLN1` factory cloning**, and universal settlement across **any `FRC-20`, `FRC-34`, or wrapped native `FORT` (`WFORT`, `FIP-115`) pair**.
 
 ---
 
@@ -111,9 +111,9 @@ FortSwap supports **every pair combination** (`FRC-20 / FRC-20`, `FRC-20 / FRC-3
 
 ## Build & Test
 
-### 1. Compile All 15 Contracts (`forc >= 0.8.7`)
+### 1. Compile All 15 Contracts (`forc >= 0.8.9`)
 
-Requires **`forc >= 0.8.7`** (for `custody.emitSealedOutput` in `WFORT` and `v0.8.7` security builds). `scripts/build.sh` fails early if an older `forc` is detected.
+Requires **`forc >= 0.8.9`** (for `noteset`, `function ... external shielded`, `custody.emitSealedOutput` in `WFORT`, and `v0.8.9` security builds). `scripts/build.sh` fails early if an older `forc` is detected.
 
 ```bash
 ./scripts/build.sh
@@ -127,8 +127,8 @@ Verifies every `.solid` artifact is strictly `<= 65,536` bytes, integer-only, an
 - **V3 & V4 Fee Units (`pips` / millionths, denominator `1_000_000`):** Fee integers `100`, `500`, `3000`, `10000` represent `0.01%` (`1 bp`), `0.05%` (`5 bps`), `0.30%` (`30 bps`), and `1.00%` (`100 bps`) respectively, strictly `< 1_000_000`.
 - **Per-Contract Scoped Caller Tags (`Poseidon2-16(spend_sk, contract)`):** A wallet's `msg.sender` on `TokenA` differs from its `msg.sender` on `ShieldedAssetVault` and `FortSwapV2Router`. Do **not** call `approve(vault)` + `depositDirectToPool` directly from a wallet. Instead:
   - **Recommended for `ScopedPermitFRC20` / `WFORT` tokens (Zero `approve()`, Single-Tx Atomic):** Sign an **FRC-2634 Scoped Cross-Contract Permit** in Honeypot (`honeypot_create_permit_link` / `fort_signScopedPermit`) and invoke `consumeScopedPermitAndCall(...)`. The Plonky3 STARK proof verifies at top level (bypassing FortVM's 64 KiB subcall cap) and atomically delivers `IFRC20Receiver(spender).onFRC20Received(owner, amount, callbackData)` with `operationHash == Poseidon2(callbackData)`:
-    - **32-byte `callbackData` (`beneficiary`)** -> atomic `FortSwapV2Router` user credit (followed by `addLiquidity` / `addLiquidityFORT` by `msg.sender == beneficiary`) or `ShieldedAssetVault` pool credit.
-    - **104-byte `callbackData`** -> single-tx atomic `FortSwapV2Router` direct swap OR intent-bound `ShieldedAssetVault` funding (`targetPool, intentHash, refundClaim, refundAfterMs`).
+    - **32-byte `callbackData` (`beneficiary`)** -> atomic `FortSwapV2Router` user credit (`userCredit[beneficiary][token]`, followed by `addLiquidity` / `addLiquidityFORT` by `msg.sender == beneficiary`). *(Rejected by `ShieldedAssetVault.onFRC20Received`: legacy 32-byte unbound pool pushes are permanently disabled to prevent front-running.)*
+    - **104-byte `callbackData`** -> single-tx atomic `FortSwapV2Router` direct swap OR intent-bound `ShieldedAssetVault` pool funding (`targetPool, intentHash, refundClaim, refundAfterMs` — the sole callback layout accepted by `ShieldedAssetVault.onFRC20Received`).
     - **105-byte `callbackData`** -> single-tx atomic `FortSwapV2Router` swap to B6 token claim (`mode=1`) or B3 Vault claim (`mode=2`).
     - **1439-byte `callbackData`** -> single-tx atomic `FortSwapV2Router` token -> native FORT swap+unwrap (`mode=4` persistent excess credit or exact payout; `mode=5` ephemeral-safe Vault claim excess refund).
   - **For unmodified legacy `FRC-20` tokens:** Use **`FortSwapV2Router.depositFRC20WithTagProof`** (domain-separated by `this.address`, `chainId`, `genesisHash`, single-use `depositNf`, `expiryMs`) or **`ShieldedAssetVault.shieldDepositFRC20WithTagProof`** (with `expiryMs`) + intent-bound **`shieldedFundPool`**.
@@ -146,7 +146,7 @@ Verifies every `.solid` artifact is strictly `<= 65,536` bytes, integer-only, an
 
 ### 2. Run Standalone `forc test` Unit Suite (Zero Rust / Zero Devnet Required)
 
-With `forc >= 0.8.7` installed from the public Fortitude GitHub Releases or `ghcr.io/grexie/fortitude:v0.8.7`, run in-process `FortVm` unit tests in under 1 ms:
+With `forc >= 0.8.9` installed from the public Fortitude GitHub Releases or `ghcr.io/grexie/fortitude:v0.8.9`, run in-process `FortVm` unit tests in under 1 ms:
 
 ```bash
 forc test -I contracts contracts/test/FortSwapMathTest.for
@@ -166,7 +166,7 @@ The test suite executes real Plonky3 KoalaBear `Fip114L2Air` STARK proofs inside
 4. Full **V3** `FORTCLN1` pool creation, zero-`caller-tag` `FortSwapV3ShieldedPositionManager`, overlapping ranges, multi-tick crossing, replay-nullifier rejection, and shielded fee collection
 5. Full **V4** Singleton `PoolManager` with `ShieldedDynamicFeeHook` dynamic fee overrides, **2-hop flash-accounted shielded swap (`FRC-20 -> FRC-34 -> FRC-34`)** with exact zero net deltas, shielded V4 LP modification, and `donate`
 6. Per-contract scoped wallet tag proofs, `FortSwapV2Router` atomic liquidity/burn/swap (`burnTo(to0, to1)`), and depositor-bound FRC-34 escrow anti-theft checks
-7. **FRC-2634 Scoped Cross-Contract Permits (`ScopedPermitFRC20`)**: zero-`approve()` atomic `ShieldedAssetVault` deposit, single-tx atomic `FortSwapV2Router` swap (`104 B` callback), and negative reverts on replay nullifier, tampered recipient/callback, and expiry!
+7. **FRC-2634 Scoped Cross-Contract Permits (`ScopedPermitFRC20`)**: zero-`approve()` intent-bound `ShieldedAssetVault` pool funding (`104 B` callback; legacy `32 B` unbound push rejected), single-tx atomic `FortSwapV2Router` swap (`104 B` callback), and negative reverts on replay nullifier, tampered recipient/callback, and expiry!
 
 ---
 
@@ -181,28 +181,30 @@ The test suite executes real Plonky3 KoalaBear `Fip114L2Air` STARK proofs inside
 
 ## Maranaia Testnet (Chain `4314`) Deployment
 
-See [`deployments/maranaia-4314.json`](deployments/maranaia-4314.json) for full code hashes, init transactions, and metadata.
+See [`deployments/maranaia-4314.json`](deployments/maranaia-4314.json) for full code hashes, deploy/init transactions, `genesis_hash` (`0x79c5bed52116e8416992857aa4c56ef8a3523dabb480bcf6d9274554b0cf51cd`), and reference token metadata.
 
-> **Pending `v0.8.7` Redeployment Notice:** The table below reflects the legacy pre-hardening `v0.8.3` Maranaia deployment (11 contracts; predating `WFORT`, `FortSwapV2Router`, `ScopedPermitFRC20`, `TestShieldedFRC34Token`, and the `v0.8.7` security remediation). `deployments/maranaia-4314.json` and this table will be refreshed immediately upon the live `v0.8.7` Maranaia `4314` redeployment.
-
-### Legacy Maranaia Testnet Deployments (`Chain 4314`, pre-`v0.8.7`)
+### Live Maranaia Testnet Deployments (`Chain 4314`, `v0.8.7` — 15 Contracts)
 
 | Contract | Address | Size | L2 Circuits | Fortscan |
 |---|---|---:|---:|---|
-| **ShieldedAssetVault** | `fort1vnfamy4cv55q5gwfkeutswpatn7zhsa0yrhp7rsch2pw3qy85r7q2eh0vq` | `47,468 B` | 6 | [View](https://fortscan.grexie.com/testnet-maranaia/contract/fort1vnfamy4cv55q5gwfkeutswpatn7zhsa0yrhp7rsch2pw3qy85r7q2eh0vq) |
-| **FortSwapMathEngine** | `fort1vgd0sx0yvwrws50ey46k2evy3d9p8ntp5cty9lkzs7at88ssfzmshnq8mk` | `26,035 B` | 0 | [View](https://fortscan.grexie.com/testnet-maranaia/contract/fort1vgd0sx0yvwrws50ey46k2evy3d9p8ntp5cty9lkzs7at88ssfzmshnq8mk) |
-| **FortSwapV2Pair (Impl)** | `fort19rxdc8ecmq3gfty36yjzmzgfnfse4e4kksf8ean5ljy5r0kpjkeskclehl` | `51,300 B` | 3 | [View](https://fortscan.grexie.com/testnet-maranaia/contract/fort19rxdc8ecmq3gfty36yjzmzgfnfse4e4kksf8ean5ljy5r0kpjkeskclehl) |
-| **FortSwapV2Factory** | `fort1urv2lvumxc7x0kp4n7m3mz5ajw8y97yct0r9jsyecqcrml7e500shsdwpv` | `16,737 B` | 0 | [View](https://fortscan.grexie.com/testnet-maranaia/contract/fort1urv2lvumxc7x0kp4n7m3mz5ajw8y97yct0r9jsyecqcrml7e500shsdwpv) |
-| **FortSwapV3Pool (Impl)** | `fort19zkfvckvceq2fst7e25nsq5rp8704ja4gdspp22jjg3mmltk69qsf9wdg5` | `56,659 B` | 0 | [View](https://fortscan.grexie.com/testnet-maranaia/contract/fort19zkfvckvceq2fst7e25nsq5rp8704ja4gdspp22jjg3mmltk69qsf9wdg5) |
-| **FortSwapV3Factory** | `fort1772r025jsmr79hy4kw38tgwgmmghkskwt3nxhn8tfk9fjjvp2sgqatwstk` | `16,966 B` | 0 | [View](https://fortscan.grexie.com/testnet-maranaia/contract/fort1772r025jsmr79hy4kw38tgwgmmghkskwt3nxhn8tfk9fjjvp2sgqatwstk) |
-| **FortSwapV3ShieldedPositionManager** | `fort1jahfw50xye56fc8nv3tkt7gngkxnmfu55289hvd7j04g6awq8j9sgpd5eu` | `23,589 B` | 3 | [View](https://fortscan.grexie.com/testnet-maranaia/contract/fort1jahfw50xye56fc8nv3tkt7gngkxnmfu55289hvd7j04g6awq8j9sgpd5eu) |
-| **FortSwapV4PoolManager (Singleton)** | `fort1q3jzx6chg58jxsf86tkcs5zvw8k0jpcdtqeqms24346kpk49x4ds7mc6n0` | `60,768 B` | 0 | [View](https://fortscan.grexie.com/testnet-maranaia/contract/fort1q3jzx6chg58jxsf86tkcs5zvw8k0jpcdtqeqms24346kpk49x4ds7mc6n0) |
-| **ShieldedDynamicFeeHook** | `fort1rmnqp3n5vj6cp47lv22ca6kkeghazx2leherdajdmfqp8fp4jwdqprmdz6` | `21,053 B` | 0 | [View](https://fortscan.grexie.com/testnet-maranaia/contract/fort1rmnqp3n5vj6cp47lv22ca6kkeghazx2leherdajdmfqp8fp4jwdqprmdz6) |
-| **FortSwapV4Router** | `fort12wq54hyutarr0tlv8jdsgsna4yjmyjetlf0m42esd0alhr67v8usu6mt0h` | `39,138 B` | 1 | [View](https://fortscan.grexie.com/testnet-maranaia/contract/fort12wq54hyutarr0tlv8jdsgsna4yjmyjetlf0m42esd0alhr67v8usu6mt0h) |
-| **ShieldedFRC34Token (`sUSD`)** | `fort1vl43g9uvdm5ru8d7mcztx37rprp0gwj02kwynu9x4jk5yryt5ktsdqyec0` | `38,504 B` | 7 | [View](https://fortscan.grexie.com/testnet-maranaia/contract/fort1vl43g9uvdm5ru8d7mcztx37rprp0gwj02kwynu9x4jk5yryt5ktsdqyec0) |
+| **WFORT** | `fort1wphlcpfvvdhpckmvjnpkvwgz89arma8ut3t22gp3desf6evqf8cq9rl4ap` | `32,951 B` | 1 | [View](https://fortscan.grexie.com/address/fort1wphlcpfvvdhpckmvjnpkvwgz89arma8ut3t22gp3desf6evqf8cq9rl4ap) |
+| **ScopedPermitFRC20 (`pUSD`)** | `fort1y2uvv6msh8a8jn7qze5h2g76yenewvkgx9c9s5psvwndejmpgatshl0st8` | `25,350 B` | 1 | [View](https://fortscan.grexie.com/address/fort1y2uvv6msh8a8jn7qze5h2g76yenewvkgx9c9s5psvwndejmpgatshl0st8) |
+| **ShieldedAssetVault** | `fort159r7deany4nzyhgqukzdq90fa5wca48g978f99pjy63a5v6gdqdq8zd86d` | `60,628 B` | 7 | [View](https://fortscan.grexie.com/address/fort159r7deany4nzyhgqukzdq90fa5wca48g978f99pjy63a5v6gdqdq8zd86d) |
+| **FortSwapMathEngine** | `fort1nv7hdc8m2u4g6ap8pnpc0vssdzm0qzetlfm42j792053whdaymhst8px56` | `26,381 B` | 0 | [View](https://fortscan.grexie.com/address/fort1nv7hdc8m2u4g6ap8pnpc0vssdzm0qzetlfm42j792053whdaymhst8px56) |
+| **FortSwapV2Pair (Impl)** | `fort14tg782kekzcftv22ncu6u4clhzuq5gc5erws2njhw2jekdpv0jlshp7azf` | `62,385 B` | 3 | [View](https://fortscan.grexie.com/address/fort14tg782kekzcftv22ncu6u4clhzuq5gc5erws2njhw2jekdpv0jlshp7azf) |
+| **FortSwapV2Factory** | `fort1yvfkh3h2wttnfemdgw76fg89a7tsyj85rhzv6cvfuq2lz9vtp9xq0gnm7q` | `17,685 B` | 0 | [View](https://fortscan.grexie.com/address/fort1yvfkh3h2wttnfemdgw76fg89a7tsyj85rhzv6cvfuq2lz9vtp9xq0gnm7q) |
+| **FortSwapV2Router** | `fort1wems4wfl5tnyawa6a952p543yuz5s03afqzex74sj2xs638gs6gsmk7xly` | `60,969 B` | 1 | [View](https://fortscan.grexie.com/address/fort1wems4wfl5tnyawa6a952p543yuz5s03afqzex74sj2xs638gs6gsmk7xly) |
+| **FortSwapV3Pool (Impl)** | `fort13g72g00nc69khsr2c60wspcxje359ae4ash8dzeam7enzlkfleysg0zcw4` | `65,306 B` | 0 | [View](https://fortscan.grexie.com/address/fort13g72g00nc69khsr2c60wspcxje359ae4ash8dzeam7enzlkfleysg0zcw4) |
+| **FortSwapV3Factory** | `fort15qr22dkm3n2nh34mt3tjepxamc2k7pkgnsut442gj90gvecplhhq23hp9e` | `16,983 B` | 0 | [View](https://fortscan.grexie.com/address/fort15qr22dkm3n2nh34mt3tjepxamc2k7pkgnsut442gj90gvecplhhq23hp9e) |
+| **FortSwapV3ShieldedPositionManager** | `fort1z23x0lxv666txluj76jamfnet6gypqew4k2nxtj82n5utupe2d7q8t25l2` | `25,377 B` | 3 | [View](https://fortscan.grexie.com/address/fort1z23x0lxv666txluj76jamfnet6gypqew4k2nxtj82n5utupe2d7q8t25l2) |
+| **FortSwapV4PoolManager (Singleton)** | `fort1m62ptp0t7y38evuzlvujdy2cha2vcqup9kdk25l6m2c0hpyuw45q0r6l4k` | `62,902 B` | 0 | [View](https://fortscan.grexie.com/address/fort1m62ptp0t7y38evuzlvujdy2cha2vcqup9kdk25l6m2c0hpyuw45q0r6l4k) |
+| **ShieldedDynamicFeeHook** | `fort1ak4w6050v0hs4ag62aru869tg8zl4hs98utx4rc84s0gzdcarc8qns26gr` | `22,447 B` | 0 | [View](https://fortscan.grexie.com/address/fort1ak4w6050v0hs4ag62aru869tg8zl4hs98utx4rc84s0gzdcarc8qns26gr) |
+| **FortSwapV4Router** | `fort1ywd3mhm6htlwqlfgyx4gy6w0j33jdavps5nknjypenqr7rey6uwqn84cs7` | `45,054 B` | 1 | [View](https://fortscan.grexie.com/address/fort1ywd3mhm6htlwqlfgyx4gy6w0j33jdavps5nknjypenqr7rey6uwqn84cs7) |
+| **ShieldedFRC34Token (`sUSD`)** | `fort18uamkd4g6gzcmhwdqludwp4t7rgj7frtkut405qz3t5r7p8km7xs9udanj` | `42,424 B` | 7 | [View](https://fortscan.grexie.com/address/fort18uamkd4g6gzcmhwdqludwp4t7rgj7frtkut405qz3t5r7p8km7xs9udanj) |
+| **TestShieldedFRC34Token (`sGOLD`)** | `fort1kus8cmn47p2y8kjcu9a50e9daxd446e6rydwj2vpkaz26jgahp5qluemd7` | `45,690 B` | 8 | [View](https://fortscan.grexie.com/address/fort1kus8cmn47p2y8kjcu9a50e9daxd446e6rydwj2vpkaz26jgahp5qluemd7) |
 
 #### Live Reference Pools (`tFRC20` FRC-20 / `sUSD` FRC-34+Escrow)
 
-- **V2 Cloned Pair (`FORTCLN1`):** `fort1nrzkxyk74k67wmdqjfwqx5hhqt0dhvq3alh09medah5lujdxqxws63w3r7` ([Fortscan](https://fortscan.grexie.com/testnet-maranaia/contract/fort1nrzkxyk74k67wmdqjfwqx5hhqt0dhvq3alh09medah5lujdxqxws63w3r7))
-- **V3 Cloned Pool (`3000 pips` = `30 bps` / `0.30%`, `tickSpacing = 60`):** `fort17s58k86nmq7h3xmvdze4trx2cuwm07tue6u2fnm42e3jukuj4nysv6suqn` ([Fortscan](https://fortscan.grexie.com/testnet-maranaia/contract/fort17s58k86nmq7h3xmvdze4trx2cuwm07tue6u2fnm42e3jukuj4nysv6suqn))
-- **V4 Singleton Pool (`DYNAMIC_FEE_FLAG` + `ShieldedDynamicFeeHook`):** `poolId = 0xdf7b62ca192a9063659606a78d46c5ab87a2c19f9f49c948958c8870b7fdd783` ([Init Tx](https://fortscan.grexie.com/testnet-maranaia/tx/71346b47ae8e38b231944b100f007a0552a63a48c161bb0f1ae2072f928d70bb))
+- **V2 Cloned Pair (`FORTCLN1`):** `fort17436rc5xh9csjm8ht2swfvjp3jtds9vlj4kkr590fwasvegqeplsxgnkf4` ([Fortscan](https://fortscan.grexie.com/address/fort17436rc5xh9csjm8ht2swfvjp3jtds9vlj4kkr590fwasvegqeplsxgnkf4))
+- **V3 Cloned Pool (`3000 pips` = `30 bps` / `0.30%`, `tickSpacing = 60`):** `fort1lqweaj8np3rljjnfj8w7d73mv7mtskl8pvlmdvznkhs7d52m0t0s86xgfl` ([Fortscan](https://fortscan.grexie.com/address/fort1lqweaj8np3rljjnfj8w7d73mv7mtskl8pvlmdvznkhs7d52m0t0s86xgfl))
+- **V4 Singleton Pool (`DYNAMIC_FEE_FLAG` + `ShieldedDynamicFeeHook`):** `poolId = 0xa1710757ac2ddfd58c804a7f110f04bbbfed7293d87d879d93a132c8ac6135e9` ([Init Tx](https://fortscan.grexie.com/tx/ca9e4aede41b2edcb5620d816285598b926e1aa22dda487a1827d7a3ee2aa203))

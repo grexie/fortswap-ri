@@ -163,7 +163,7 @@ contract FortSwapV4Router is IUnlockCallback, IFRC165 {
     ///         so relayers/front-runners can NEVER tamper with liquidity size, direction, currencies, or `hookData`.
     ///         - On add (`isAdd == true`): `amount0Bound`/`amount1Bound` (if > 0) enforce max token input caps.
     ///         - On remove (`isAdd == false`): `amount0Bound`/`amount1Bound` enforce min token output slippage guards.
-    shielded external function shieldedModifyLiquidity(
+    function shieldedModifyLiquidity(
         private bytes32 spendSk,
         private bytes32 positionSalt,
         private bytes32 actionNonce,
@@ -184,7 +184,7 @@ contract FortSwapV4Router is IUnlockCallback, IFRC165 {
         bytes memory rangeData,
         bytes memory hookData,
         bytes memory zkProof
-    ) returns (int256 delta0, int256 delta1) {
+    ) external shielded returns (int256 delta0, int256 delta1) {
         circuit {
             bytes32 ownerPk = poseidon2(DOM_SPEND_PK, spendSk);
             require(poseidon2(0x46545304, domainSep, ownerPk, rangeHash, positionSalt) == positionCommitment);

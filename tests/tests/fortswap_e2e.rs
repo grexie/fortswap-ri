@@ -545,6 +545,12 @@ fn prove_circuit(
                     .unwrap_or_else(|| panic!("missing pub hashed `{param_name}`"));
                 bytes32_to_koala_hashed(raw)
             }
+            PublicBinding::HashedDynamic { param_name } => {
+                let raw = pub_digests
+                    .get(param_name.as_str())
+                    .unwrap_or_else(|| panic!("missing pub hashed dynamic `{param_name}`"));
+                bytes32_to_koala_strict(raw).unwrap_or_else(|_| bytes32_to_koala_hashed(raw))
+            }
             PublicBinding::Uint128Limbs { param_name } => {
                 let v = *pub_u128s
                     .get(param_name.as_str())
@@ -3193,13 +3199,72 @@ async fn test_7_frc2634_scoped_permit_atomic_vault_and_v2_router_swap() {
         pl
     };
 
-    // 1. Seed initial V2 pool liquidity via ZERO-APPROVE `ScopedPermitFRC20.consumeScopedPermitAndCall` -> `Vault.onFRC20Received`!
+    // 0. SWAP-002 Residual regression: legacy 32-byte unbound FRC-20 push into `ShieldedAssetVault`
+    //    MUST BE REJECTED via BOTH `transferAndCall` AND `consumeScopedPermitAndCall`!
+    {
+        let mut pl_legacy_tac = Vec::from(fip4_selector("transferAndCall(tag32,uint256,bytes)"));
+        pl_legacy_tac.extend_from_slice(vault_addr.as_bytes());
+        pl_legacy_tac.extend_from_slice(&u256_le(1_000));
+        push_fip4_bytes(&mut pl_legacy_tac, pair_addr.as_bytes());
+        let tac_res = w.call(token_a, alice_tag_a, pl_legacy_tac).await;
+        assert!(
+            matches!(&tac_res.status, VmStatus::Reverted(m) if m.contains("bound funding requires 104B")),
+            "SWAP-002: legacy 32-byte transferAndCall push into Vault MUST revert, got {:?}",
+            tac_res.status
+        );
+
+        let legacy_cb = pair_addr.as_bytes().to_vec();
+        let legacy_exp = w.ts_ms + 60_000;
+        let (ah_b, sh_b, op_hash_b, ds_b, digest_b, nf_b, proof) = build_scoped_permit(
+            token_a,
+            alice_tag_a,
+            vault_addr,
+            &legacy_cb,
+            1_000,
+            1_000,
+            legacy_exp,
+            b"legacy-32b-vault-reject",
+            70,
+        );
+        let pl_legacy_perm = encode_consume_permit_and_call(
+            alice_tag_a,
+            vault_addr,
+            sh_b,
+            op_hash_b,
+            ah_b,
+            ds_b,
+            digest_b,
+            nf_b,
+            1_000,
+            1_000,
+            legacy_exp,
+            &legacy_cb,
+            &proof,
+        );
+        let perm_res = w.call(token_a, ephem_tag(&alice_sk_raw, token_a, b"legacy-32b"), pl_legacy_perm).await;
+        assert!(
+            matches!(&perm_res.status, VmStatus::Reverted(m) if m.contains("bound funding requires 104B")),
+            "SWAP-002: legacy 32-byte consumeScopedPermitAndCall push into Vault MUST revert, got {:?}",
+            perm_res.status
+        );
+    }
+
+    // 1. Seed initial V2 pool liquidity via ZERO-APPROVE `ScopedPermitFRC20.consumeScopedPermitAndCall`
+    //    -> `Vault.onFRC20Received` using the mandatory 104-byte intent-bound funding envelope!
     //    (Notice: Alice NEVER calls `approve()` on TokenA or TokenB!)
+    let alice_tag_pair = scoped_tag(&alice_sk_raw, pair_addr);
+    let ih_seed_mint = intent_v2_mint(alice_tag_pair, alice_tag_pair);
+    let refund_after_ms = w.ts_ms + 120_000;
     for (tok, owner_tag, seed, lbl) in [
         (token_a, alice_tag_a, 71u8, b"seed-a".as_slice()),
         (token_b, alice_tag_b, 72u8, b"seed-b".as_slice()),
     ] {
-        let cb_data = pair_addr.as_bytes().to_vec(); // 32-byte target pool for Vault.onFRC20Received
+        let mut cb_data = Vec::with_capacity(104);
+        cb_data.extend_from_slice(pair_addr.as_bytes());
+        cb_data.extend_from_slice(&ih_seed_mint);
+        cb_data.extend_from_slice(&d_bytes(&d_hash(&[b"ref-".as_slice(), lbl].concat())));
+        cb_data.extend_from_slice(&refund_after_ms.to_le_bytes());
+        assert_eq!(cb_data.len(), 104);
         let expiry_ms = w.ts_ms + 60_000;
         let (ah_b, sh_b, op_hash_b, ds_b, digest_b, nf_b, proof) = build_scoped_permit(
             tok,
@@ -3228,7 +3293,7 @@ async fn test_7_frc2634_scoped_permit_atomic_vault_and_v2_router_swap() {
             &proof,
         );
 
-        // Relayer / ephemeral caller submits top-level token call -> atomically credits Vault poolBalance[pair][tok]!
+        // Relayer / ephemeral caller submits top-level token call -> atomically credits Vault intent-bound funding!
         assert_eq!(w.call_ok(tok, ephem_tag(&alice_sk_raw, tok, lbl), pl.clone()).await, vec![1u8]);
 
         // Replay of exact same single-use permit MUST REVERT!
@@ -3238,8 +3303,8 @@ async fn test_7_frc2634_scoped_permit_atomic_vault_and_v2_router_swap() {
 
     // Mint initial pair LP shares (100_000 / 100_000 reserves)
     let mut pl_mint = Vec::from(fip4_selector("mint(tag32)"));
-    pl_mint.extend_from_slice(&scoped_tag(&alice_sk_raw, pair_addr));
-    w.call_ok(pair_addr, scoped_tag(&alice_sk_raw, pair_addr), pl_mint).await;
+    pl_mint.extend_from_slice(&alice_tag_pair);
+    w.call_ok(pair_addr, alice_tag_pair, pl_mint).await;
 
     // 2. Single-Transaction Atomic Zero-Approve Swap via `ScopedPermitFRC20.consumeScopedPermitAndCall`
     //    -> `FortSwapV2Router.onFRC20Received` (104-byte atomic swap payload)!
@@ -4484,6 +4549,7 @@ contract V4TokenClaimCaller is IUnlockCallback {
         (int256 d0, int256 d1) = IFortSwapV4PoolManager(pm).swap(poolId, true, -int256(uint256(amtIn)), 4295128740, bytes(""));
         uint128 paid = uint128(uint256(-d0));
         uint256 got = uint256(d1);
+        IFortSwapVault(vault).consumeBoundFunding(cIn, crypto.poseidon2(data), paid);
         IFortSwapV4PoolManager(pm).sync(cIn);
         require(IFortSwapVault(vault).poolTransferCredit(cIn, pm, paid), "transfer fail");
         IFortSwapV4PoolManager(pm).settle(cIn);
@@ -5020,14 +5086,28 @@ contract V4TokenClaimCaller is IUnlockCallback {
     assert!(eve_out0 <= eve_in0, "SWAP-003/Astra V4: attacker stole token0 fees ({eve_out0} > {eve_in0})!");
     assert!(eve_out1 <= eve_in1, "SWAP-003/Astra V4: attacker stole token1 fees ({eve_out1} > {eve_in1})!");
 
-    // R4-7: V4 `takeToTokenClaim` settles FRC-34 directly into token escrow claim!
-    let mut pl_f_tc = Vec::from(fip4_selector("transferAndCall(tag32,uint256,bytes)"));
-    pl_f_tc.extend_from_slice(vault_addr.as_bytes());
-    pl_f_tc.extend_from_slice(&u256_le(10_000));
-    push_fip4_bytes(&mut pl_f_tc, v4_tc_addr.as_bytes());
-    w.call_ok(tusd, alice_tag_tusd, pl_f_tc).await;
-
+    // R4-7: V4 `takeToTokenClaim` settles FRC-34 directly into token escrow claim (funded via 104B intent-bound envelope)!
     let v4_tc_claim = d_bytes(&p2_sponge(DOM_FS_CLAIM, &[gds_k, tc_sec, d_hash(b"v4-tc-non")]));
+    let mut v4_tc_data = Vec::with_capacity(32 + 32 + 32 + 16 + 32);
+    v4_tc_data.extend_from_slice(&v4_pid);
+    v4_tc_data.extend_from_slice(tusd.as_bytes());
+    v4_tc_data.extend_from_slice(sgold.as_bytes());
+    v4_tc_data.extend_from_slice(&10_000u128.to_le_bytes());
+    v4_tc_data.extend_from_slice(&v4_tc_claim);
+    let ih_v4_tc = k_hash(&v4_tc_data).0;
+    {
+        let mut cb104 = Vec::with_capacity(104);
+        cb104.extend_from_slice(v4_tc_addr.as_bytes());
+        cb104.extend_from_slice(&ih_v4_tc);
+        cb104.extend_from_slice(&d_bytes(&d_hash(b"v4-tc-ref")));
+        cb104.extend_from_slice(&dl.to_le_bytes());
+        let mut pl_f_tc = Vec::from(fip4_selector("transferAndCall(tag32,uint256,bytes)"));
+        pl_f_tc.extend_from_slice(vault_addr.as_bytes());
+        pl_f_tc.extend_from_slice(&u256_le(10_000));
+        push_fip4_bytes(&mut pl_f_tc, &cb104);
+        w.call_ok(tusd, alice_tag_tusd, pl_f_tc).await;
+    }
+
     let mut pl_v4tc = Vec::from(fip4_selector("swapToTokenClaim(bytes32,tag32,tag32,uint128,bytes32)"));
     pl_v4tc.extend_from_slice(&v4_pid);
     pl_v4tc.extend_from_slice(tusd.as_bytes());
@@ -5184,15 +5264,21 @@ contract ReentrantPoolHook is IHooks {
     let sync_tester_src = r#"
 // SPDX-License-Identifier: MIT
 pragma forlica ^0.8.0;
+import "../interfaces/IFortSwapVault.for";
 import "../interfaces/IFortSwapV4.for";
 contract SyncLeakTester is IUnlockCallback {
     tag32 public pm;
-    constructor(tag32 _pm) { pm = _pm; }
+    tag32 public vault;
+    constructor(tag32 _pm, tag32 _vault) { pm = _pm; vault = _vault; }
     function doSyncOnly(tag32 cur) external {
         IFortSwapV4PoolManager(pm).unlock(abi.encode(uint8(1), cur));
     }
     function doSettleWithoutSync(tag32 cur) external {
         IFortSwapV4PoolManager(pm).unlock(abi.encode(uint8(2), cur));
+    }
+    function creditPmFromBound(tag32 cur, bytes32 ih, uint128 amt) external {
+        IFortSwapVault(vault).consumeBoundFunding(cur, ih, amt);
+        require(IFortSwapVault(vault).poolTransferCredit(cur, pm, amt), "xfer failed");
     }
     function unlockCallback(bytes memory data) external returns (bytes memory) {
         (uint8 mode, tag32 cur) = abi.decode(data, (uint8, tag32));
@@ -5254,7 +5340,10 @@ contract SyncLeakTester is IUnlockCallback {
     w.deploy(r_addr, &v4r_c, alice_r, init_r).await;
 
     w.deploy(hook_addr, &reent_hook_c, [0x44; 32], pm_addr.as_bytes().to_vec()).await;
-    w.deploy(sync_addr, &sync_tester_c, [0x45; 32], pm_addr.as_bytes().to_vec()).await;
+    let mut init_sync = Vec::new();
+    init_sync.extend_from_slice(pm_addr.as_bytes());
+    init_sync.extend_from_slice(vault_addr.as_bytes());
+    w.deploy(sync_addr, &sync_tester_c, [0x45; 32], init_sync).await;
 
     // 1. Initialize pool with ReentrantPoolHook and add liquidity
     let mut pl_i = Vec::from(fip4_selector("initialize(tag32,tag32,u32,i32,tag32,uint256)"));
@@ -5332,12 +5421,39 @@ contract SyncLeakTester is IUnlockCallback {
     pl_so.extend_from_slice(tok_a.as_bytes());
     w.call_ok(sync_addr, [0x45; 32], pl_so).await;
 
-    // Send 1_000 tok_a directly into pm_addr Vault balance, then try `settle(tok_a)` without fresh `sync()` -> MUST revert!
-    let mut pl_gift = Vec::from(fip4_selector("transferAndCall(tag32,uint256,bytes)"));
-    pl_gift.extend_from_slice(vault_addr.as_bytes());
-    pl_gift.extend_from_slice(&u256_le(1_000));
-    push_fip4_bytes(&mut pl_gift, pm_addr.as_bytes());
-    w.call_ok(tok_a, alice_a, pl_gift).await;
+    // Legacy 32-byte unbound FRC-20 push directly to `pm_addr` MUST revert (`SWAP-002`)!
+    {
+        let mut pl_legacy_gift = Vec::from(fip4_selector("transferAndCall(tag32,uint256,bytes)"));
+        pl_legacy_gift.extend_from_slice(vault_addr.as_bytes());
+        pl_legacy_gift.extend_from_slice(&u256_le(1_000));
+        push_fip4_bytes(&mut pl_legacy_gift, pm_addr.as_bytes());
+        let leg_res = w.call(tok_a, alice_a, pl_legacy_gift).await;
+        assert!(
+            matches!(&leg_res.status, VmStatus::Reverted(m) if m.contains("bound funding requires 104B")),
+            "SWAP-002: legacy 32B unbound push into Vault for pm_addr MUST revert, got {:?}",
+            leg_res.status
+        );
+    }
+
+    // Credit 1_000 tok_a into `pm_addr` via intent-bound funding + `poolTransferCredit`, then try `settle(tok_a)` without fresh `sync()` -> MUST revert!
+    let ih_gift = d_bytes(&d_hash(b"t12-gift-pm"));
+    {
+        let mut cb104 = Vec::with_capacity(104);
+        cb104.extend_from_slice(sync_addr.as_bytes());
+        cb104.extend_from_slice(&ih_gift);
+        cb104.extend_from_slice(&d_bytes(&d_hash(b"t12-gift-ref")));
+        cb104.extend_from_slice(&dl.to_le_bytes());
+        let mut pl_gift = Vec::from(fip4_selector("transferAndCall(tag32,uint256,bytes)"));
+        pl_gift.extend_from_slice(vault_addr.as_bytes());
+        pl_gift.extend_from_slice(&u256_le(1_000));
+        push_fip4_bytes(&mut pl_gift, &cb104);
+        w.call_ok(tok_a, alice_a, pl_gift).await;
+    }
+    let mut pl_cp_pm = Vec::from(fip4_selector("creditPmFromBound(tag32,bytes32,uint128)"));
+    pl_cp_pm.extend_from_slice(tok_a.as_bytes());
+    pl_cp_pm.extend_from_slice(&ih_gift);
+    pl_cp_pm.extend_from_slice(&1_000u128.to_le_bytes());
+    w.call_ok(sync_addr, [0x45; 32], pl_cp_pm).await;
 
     let mut pl_sn = Vec::from(fip4_selector("doSettleWithoutSync(tag32)"));
     pl_sn.extend_from_slice(tok_a.as_bytes());
@@ -6019,6 +6135,9 @@ contract ClaimGriefer is IFRC34EscrowReceiver {
     function trySelfDisburse(tag32 vault, tag32 asset, uint128 amt) external {
         IFortSwapVault(vault).poolDisburseDirect(asset, vault, amt);
     }
+    function consumeBound(tag32 vault, tag32 asset, bytes32 ih) external returns (uint128) {
+        return IFortSwapVault(vault).consumeBoundFunding(asset, ih, type(uint128).max);
+    }
 }
 "#;
     let griefer_c = compile_inline_contract(griefer_src, "contracts/core/ShieldedAssetVault.for");
@@ -6333,11 +6452,26 @@ contract VaultSelfDepositCaller {
         init.extend_from_slice(&genesis);
         w.deploy(addr, &frc20_c, holder, init).await;
     }
-    let mut pl_fg = Vec::from(fip4_selector("transferAndCall(tag32,uint256,bytes)"));
-    pl_fg.extend_from_slice(vault_zero.as_bytes());
-    pl_fg.extend_from_slice(&u256_le(500));
-    push_fip4_bytes(&mut pl_fg, griefer_addr.as_bytes());
-    w.call_ok(big_a, alice_ba, pl_fg).await;
+    let t14_dl = w.ts_ms + 60_000;
+    let ih_g1 = d_bytes(&d_hash(b"t14-g1-ih"));
+    {
+        let mut cb104 = Vec::with_capacity(104);
+        cb104.extend_from_slice(griefer_addr.as_bytes());
+        cb104.extend_from_slice(&ih_g1);
+        cb104.extend_from_slice(&d_bytes(&d_hash(b"t14-g1-ref")));
+        cb104.extend_from_slice(&t14_dl.to_le_bytes());
+        let mut pl_fg = Vec::from(fip4_selector("transferAndCall(tag32,uint256,bytes)"));
+        pl_fg.extend_from_slice(vault_zero.as_bytes());
+        pl_fg.extend_from_slice(&u256_le(500));
+        push_fip4_bytes(&mut pl_fg, &cb104);
+        w.call_ok(big_a, alice_ba, pl_fg).await;
+
+        let mut pl_cb = Vec::from(fip4_selector("consumeBound(tag32,tag32,bytes32)"));
+        pl_cb.extend_from_slice(vault_zero.as_bytes());
+        pl_cb.extend_from_slice(big_a.as_bytes());
+        pl_cb.extend_from_slice(&ih_g1);
+        assert_eq!(read_u128_le(&w.call_ok(griefer_addr, [0x65; 32], pl_cb).await), 500);
+    }
 
     let mut pl_sd = Vec::from(fip4_selector("trySelfDisburse(tag32,tag32,uint128)"));
     pl_sd.extend_from_slice(vault_zero.as_bytes());
@@ -6349,11 +6483,25 @@ contract VaultSelfDepositCaller {
     // then a second contract (`griefer2`) opens the EXACT SAME `shared_v_cm` for 200 wei -> ZERO collision!
     let griefer2_addr = Address([0xFE; 32]);
     w.deploy(griefer2_addr, &griefer_c, [0x65; 32], Vec::new()).await;
-    let mut pl_fg2 = Vec::from(fip4_selector("transferAndCall(tag32,uint256,bytes)"));
-    pl_fg2.extend_from_slice(vault_zero.as_bytes());
-    pl_fg2.extend_from_slice(&u256_le(500));
-    push_fip4_bytes(&mut pl_fg2, griefer2_addr.as_bytes());
-    w.call_ok(big_a, alice_ba, pl_fg2).await;
+    let ih_g2 = d_bytes(&d_hash(b"t14-g2-ih"));
+    {
+        let mut cb104 = Vec::with_capacity(104);
+        cb104.extend_from_slice(griefer2_addr.as_bytes());
+        cb104.extend_from_slice(&ih_g2);
+        cb104.extend_from_slice(&d_bytes(&d_hash(b"t14-g2-ref")));
+        cb104.extend_from_slice(&t14_dl.to_le_bytes());
+        let mut pl_fg2 = Vec::from(fip4_selector("transferAndCall(tag32,uint256,bytes)"));
+        pl_fg2.extend_from_slice(vault_zero.as_bytes());
+        pl_fg2.extend_from_slice(&u256_le(500));
+        push_fip4_bytes(&mut pl_fg2, &cb104);
+        w.call_ok(big_a, alice_ba, pl_fg2).await;
+
+        let mut pl_cb2 = Vec::from(fip4_selector("consumeBound(tag32,tag32,bytes32)"));
+        pl_cb2.extend_from_slice(vault_zero.as_bytes());
+        pl_cb2.extend_from_slice(big_a.as_bytes());
+        pl_cb2.extend_from_slice(&ih_g2);
+        assert_eq!(read_u128_le(&w.call_ok(griefer2_addr, [0x65; 32], pl_cb2).await), 500);
+    }
 
     let shared_v_cm = d_bytes(&d_hash(b"t14-shared-vault-cm"));
     let mut pl_gv1 = Vec::from(fip4_selector("griefVaultClaim(tag32,tag32,bytes32,uint128)"));
@@ -6816,13 +6964,33 @@ contract ReentrantInitHook is IHooks {
         push_fip4_bytes(&mut pl, &cb104);
         w.call_ok(tok_a, alice_a, pl).await;
     }
-    // Eve pushes 1 wei of tok_b directly to pair and calls `pair.mint(alice_pair)` from `eve_pair` -> MUST REVERT!
+    // SWAP-002 + Blocker #3:
+    // (a) Eve's legacy 32-byte unbound push directly to `pair_addr` MUST REVERT at `Vault.onFRC20Received`!
+    // (b) Even if Eve funds 1 wei via a valid 104-byte bound envelope for `(1, eve_pair, alice_pair)`
+    //     and calls `pair.mint(alice_pair)` from `eve_pair`, it STILL REVERTS!
     {
         let mut pl_e1 = Vec::from(fip4_selector("transferAndCall(tag32,uint256,bytes)"));
         pl_e1.extend_from_slice(vault_addr.as_bytes());
         pl_e1.extend_from_slice(&u256_le(1));
         push_fip4_bytes(&mut pl_e1, pair_addr.as_bytes());
-        w.call_ok(tok_b, eve_b, pl_e1).await;
+        let leg_res = w.call(tok_b, eve_b, pl_e1).await;
+        assert!(
+            matches!(&leg_res.status, VmStatus::Reverted(m) if m.contains("bound funding requires 104B")),
+            "SWAP-002: Eve legacy 32B unbound push into Vault for pair_addr MUST revert, got {:?}",
+            leg_res.status
+        );
+
+        let ih_eve_front = intent_v2_mint(eve_pair, alice_pair);
+        let mut cb104_e = Vec::with_capacity(104);
+        cb104_e.extend_from_slice(pair_addr.as_bytes());
+        cb104_e.extend_from_slice(&ih_eve_front);
+        cb104_e.extend_from_slice(&d_bytes(&d_hash(b"t15-eve-r")));
+        cb104_e.extend_from_slice(&v2_dl.to_le_bytes());
+        let mut pl_eb = Vec::from(fip4_selector("transferAndCall(tag32,uint256,bytes)"));
+        pl_eb.extend_from_slice(vault_addr.as_bytes());
+        pl_eb.extend_from_slice(&u256_le(1));
+        push_fip4_bytes(&mut pl_eb, &cb104_e);
+        w.call_ok(tok_b, eve_b, pl_eb).await;
 
         let mut pl_em = Vec::from(fip4_selector("mint(tag32)"));
         pl_em.extend_from_slice(&alice_pair);

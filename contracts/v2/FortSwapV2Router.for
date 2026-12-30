@@ -379,7 +379,7 @@ contract FortSwapV2Router is IFRC20Receiver, IFRC165 {
 
     /// @notice Beneficiary-bound, domain-separated (`this.address`, `chainId`, `genesisHash`), expiry-checked,
     ///         single-use ZK-proven deposit of ANY unmodified FRC-20 token across distinct per-contract scoped tags.
-    shielded external function depositFRC20WithTagProof(
+    function depositFRC20WithTagProof(
         private bytes32 spendSk,
         tag32 asset,
         bytes32 assetHash,
@@ -393,7 +393,7 @@ contract FortSwapV2Router is IFRC20Receiver, IFRC165 {
         uint64 expiryMs,
         uint128 amount,
         bytes memory zkProof
-    ) returns (bool) {
+    ) external shielded returns (bool) {
         circuit {
             bytes32 tagCtx = poseidon2(0x46540106, assetHash, zeroSalt);
             require(poseidon2(0x46540107, spendSk, tagCtx) == tokenOwnerTag);

@@ -178,7 +178,7 @@ contract WFORT is IFRC20, IWFORT, IFRC20Push, IFRC2634ScopedPermit, IFRC165 {
         return true;
     }
 
-    shielded external function consumeScopedPermitAndCall(
+    function consumeScopedPermitAndCall(
         private bytes32 spendSk,
         private bytes32 permitNonce,
         private uint128 remainingCap,
@@ -197,7 +197,7 @@ contract WFORT is IFRC20, IWFORT, IFRC20Push, IFRC2634ScopedPermit, IFRC165 {
         uint64 expiryMs,
         bytes memory callbackData,
         bytes memory zkProof
-    ) returns (bool) {
+    ) external shielded returns (bool) {
         circuit {
             bytes32 tagCtx = poseidon2(0x46540106, assetHash, zeroSalt);
             require(poseidon2(0x46540107, spendSk, tagCtx) == tokenOwnerTag);

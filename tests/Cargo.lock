@@ -868,7 +868,7 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "forc"
-version = "0.8.7"
+version = "0.8.9"
 dependencies = [
  "anyhow",
  "bytes",
@@ -904,7 +904,7 @@ dependencies = [
 
 [[package]]
 name = "fort-crypto"
-version = "0.8.7"
+version = "0.8.9"
 dependencies = [
  "anyhow",
  "base64",
@@ -926,7 +926,7 @@ dependencies = [
 
 [[package]]
 name = "fort-node"
-version = "0.8.7"
+version = "0.8.9"
 dependencies = [
  "anyhow",
  "bytes",
@@ -959,7 +959,7 @@ dependencies = [
 
 [[package]]
 name = "fort-state"
-version = "0.8.7"
+version = "0.8.9"
 dependencies = [
  "anyhow",
  "fort-crypto",
@@ -975,7 +975,7 @@ dependencies = [
 
 [[package]]
 name = "fort-vm"
-version = "0.8.7"
+version = "0.8.9"
 dependencies = [
  "anyhow",
  "fort-crypto",
@@ -992,7 +992,7 @@ dependencies = [
 
 [[package]]
 name = "fort-zk"
-version = "0.8.7"
+version = "0.8.9"
 dependencies = [
  "anyhow",
  "hex",
@@ -3291,6 +3291,7 @@ dependencies = [
 [[package]]
 name = "solid-core"
 version = "0.1.0"
+source = "git+https://github.com/grexie/solid.git?rev=75685a3935c2bc7ab9103304787819c56a801cad#75685a3935c2bc7ab9103304787819c56a801cad"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3320,6 +3321,7 @@ dependencies = [
 [[package]]
 name = "solid-pkg"
 version = "0.1.0"
+source = "git+https://github.com/grexie/solid.git?rev=75685a3935c2bc7ab9103304787819c56a801cad#75685a3935c2bc7ab9103304787819c56a801cad"
 dependencies = [
  "anyhow",
  "base64",

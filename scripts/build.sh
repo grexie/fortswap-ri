@@ -3,7 +3,7 @@ set -euo pipefail
 
 MIN_FORC_MAJOR=0
 MIN_FORC_MINOR=8
-MIN_FORC_PATCH=7
+MIN_FORC_PATCH=9
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 FORC_BIN="${FORC:-forc}"
@@ -16,7 +16,7 @@ if ! command -v "$FORC_BIN" >/dev/null 2>&1; then
   fi
 fi
 
-# Enforce minimum forc version (>= 0.8.7) required for `custody.emitSealedOutput` (WFORT) and v0.8.7 hardening.
+# Enforce minimum forc version (>= 0.8.9) required for `noteset`, `external shielded`, `custody.emitSealedOutput` (WFORT), and v0.8.9 hardening.
 FORC_VER_RAW="$("$FORC_BIN" --version 2>&1 | head -n 1 || true)"
 FORC_SEMVER="$(echo "$FORC_VER_RAW" | sed -E 's/^[^0-9]*([0-9]+\.[0-9]+\.[0-9]+).*$/\1/')"
 if [[ ! "$FORC_SEMVER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
@@ -33,7 +33,7 @@ elif [ "$F_MAJ" -eq "$MIN_FORC_MAJOR" ] && [ "$F_MIN" -eq "$MIN_FORC_MINOR" ] &&
   version_ok=1
 fi
 if [ "$version_ok" -ne 1 ] && [ "${FORC_ALLOW_UNRELEASED:-0}" != "1" ]; then
-  echo "error: forc >= ${MIN_FORC_MAJOR}.${MIN_FORC_MINOR}.${MIN_FORC_PATCH} is required for custody.emitSealedOutput (WFORT) and v0.8.7 artifacts (found: $FORC_VER_RAW)" >&2
+  echo "error: forc >= ${MIN_FORC_MAJOR}.${MIN_FORC_MINOR}.${MIN_FORC_PATCH} is required for noteset, external shielded, custody.emitSealedOutput (WFORT), and v0.8.9 artifacts (found: $FORC_VER_RAW)" >&2
   exit 1
 fi
 echo "==> Using $FORC_VER_RAW ($FORC_BIN)"

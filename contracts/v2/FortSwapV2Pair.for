@@ -39,7 +39,7 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC20Push, IFRC165 {
     mapping(tag32 => mapping(tag32 => uint256)) public allowance;
 
     /// Depth-20 KoalaBear Poseidon2 shielded LP note tree (`DOM_FS_LP_V2 = 0x46545303`).
-    shielded mapping(bytes32 => uint128) private lpNotes;
+    noteset private lpNotes;
     mapping(bytes32 => bool) private seenLpNotes;
 
     uint8 private unlocked;
@@ -223,7 +223,7 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC20Push, IFRC165 {
     /// @notice FIP-114 Level 2 Shielded LP Mint: mints newly earned LP shares directly into private
     ///         KoalaBear Poseidon2 Merkle leaves (`lpNotes`) without revealing the LP's wallet address.
     ///         Slippage- and deadline-protected: `minLiquidity <= mintedLiquidity <= actualLiquidity`.
-    shielded external function shieldedMintLP(
+    function shieldedMintLP(
         private bytes32 outStealth0,
         private bytes32 outBlind0,
         private uint128 valOut0,
@@ -239,7 +239,7 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC20Push, IFRC165 {
         bytes32 auxHash,
         bytes memory encryptedNotes,
         bytes memory zkProof
-    ) returns (uint128) {
+    ) external shielded returns (uint128) {
         circuit {
             require(poseidon2(0x46545303, domainSep, outStealth0, valOut0, outBlind0) == outCm0);
             require(poseidon2(0x46545303, domainSep, outStealth1, valOut1, outBlind1) == outCm1);
@@ -286,7 +286,7 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC20Push, IFRC165 {
     }
 
     /// @notice Private 2-in / 2-out shielded LP token transfer inside `lpNotes` (zero wallet addresses).
-    shielded external function shieldedTransferLP(
+    function shieldedTransferLP(
         private bytes32 spendSk,
         private bool active1,
         private bytes32 tweak0,
@@ -312,7 +312,7 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC20Push, IFRC165 {
         bytes32 auxHash,
         bytes memory encryptedNotes,
         bytes memory zkProof
-    ) returns (bool) {
+    ) external shielded returns (bool) {
         circuit {
             require_zero_if_inactive(active1, valIn1);
             bytes32 ownerPk = poseidon2(DOM_SPEND_PK, spendSk);
@@ -419,7 +419,7 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC20Push, IFRC165 {
     /// @notice FIP-114 Level 2 Shielded LP Burn: STARK-proves ownership of shielded LP shares, enforces
     ///         circuit-bound `amount0Min`, `amount1Min`, and `deadlineMs`, returns shielded change, and
     ///         disburses exact proportional `(amount0, amount1)` to fresh unlinkable shielded claims.
-    shielded external function shieldedBurnLP(
+    function shieldedBurnLP(
         private bytes32 spendSk,
         private bool active1,
         private bytes32 tweak0,
@@ -447,7 +447,7 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC20Push, IFRC165 {
         bytes32 auxHash,
         bytes memory encryptedNotes,
         bytes memory zkProof
-    ) returns (uint256 amount0, uint256 amount1) {
+    ) external shielded returns (uint256 amount0, uint256 amount1) {
         circuit {
             require_zero_if_inactive(active1, valIn1);
             bytes32 ownerPk = poseidon2(DOM_SPEND_PK, spendSk);

@@ -132,7 +132,7 @@ contract ScopedPermitFRC20 is IFRC20, IFRC20Push, IFRC2634ScopedPermit, IFRC165 
     ///         in a single transaction with zero prior `approve()`. Callable by the owner or any relayer
     ///         because `spender`, `maxAmount`, `expiryMs`, `operationHash == poseidon2(callbackData)`,
     ///         `domainSep`, `genesisDigest`, and `permitNf` are all cryptographically pinned in the STARK.
-    shielded external function consumeScopedPermitAndCall(
+    function consumeScopedPermitAndCall(
         private bytes32 spendSk,
         private bytes32 permitNonce,
         private uint128 remainingCap,
@@ -151,7 +151,7 @@ contract ScopedPermitFRC20 is IFRC20, IFRC20Push, IFRC2634ScopedPermit, IFRC165 
         uint64 expiryMs,
         bytes memory callbackData,
         bytes memory zkProof
-    ) returns (bool) {
+    ) external shielded returns (bool) {
         circuit {
             bytes32 tagCtx = poseidon2(0x46540106, assetHash, zeroSalt);
             require(poseidon2(0x46540107, spendSk, tagCtx) == tokenOwnerTag);

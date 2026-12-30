@@ -24,8 +24,8 @@ contract TestShieldedFRC34Token is IFRC34, IFRC34Escrow, IFRC165 {
     uint128 public faucetMinted;
     uint128 public totalEscrowed;
 
-    shielded mapping(bytes32 => uint128) private entries;
-    shielded mapping(bytes32 => bytes32) private kvEntries;
+    noteset private entries;
+    noteset private kvEntries;
     mapping(bytes32 => bool) private seenCommitments;
     mapping(bytes32 => bool) private seenKvCommitments;
 
@@ -88,7 +88,7 @@ contract TestShieldedFRC34Token is IFRC34, IFRC34Escrow, IFRC165 {
 
     /// @notice Testnet-only open faucet circuit: requires NO minter secret, enforces exact `faucetAmount`,
     ///         respects `maxSupply`, nullifies `mintNf`, and emits standard `ShieldedMint` for scanners.
-    shielded external function shieldedFaucet(
+    function shieldedFaucet(
         private bytes32 faucetNonce,
         private bytes32 outMap0,
         private bytes32 outSlot0,
@@ -108,7 +108,7 @@ contract TestShieldedFRC34Token is IFRC34, IFRC34Escrow, IFRC165 {
         bytes32 auxHash,
         bytes memory encryptedNotes,
         bytes memory zkProof
-    ) returns (bool) {
+    ) external shielded returns (bool) {
         circuit {
             require(poseidon2(DOM_FRC34_MINT_NF, domainSep, faucetNonce) == mintNf);
 
@@ -143,7 +143,7 @@ contract TestShieldedFRC34Token is IFRC34, IFRC34Escrow, IFRC165 {
         return true;
     }
 
-    shielded external function shieldedMint(
+    function shieldedMint(
         private bytes32 minterSk,
         private bytes32 mintNonce,
         private bytes32 outMap0,
@@ -165,7 +165,7 @@ contract TestShieldedFRC34Token is IFRC34, IFRC34Escrow, IFRC165 {
         bytes32 auxHash,
         bytes memory encryptedNotes,
         bytes memory zkProof
-    ) returns (bool) {
+    ) external shielded returns (bool) {
         circuit {
             require(poseidon2(DOM_SPEND_PK, minterSk) == minterComm);
             require(poseidon2(DOM_FRC34_MINT_NF, domainSep, minterSk, mintNonce) == mintNf);
@@ -196,7 +196,7 @@ contract TestShieldedFRC34Token is IFRC34, IFRC34Escrow, IFRC165 {
         return true;
     }
 
-    shielded external function shieldedTransfer(
+    function shieldedTransfer(
         private bytes32 spendSk,
         private bool active1,
         private bytes32 tweak0,
@@ -230,7 +230,7 @@ contract TestShieldedFRC34Token is IFRC34, IFRC34Escrow, IFRC165 {
         bytes32 auxHash,
         bytes memory encryptedNotes,
         bytes memory zkProof
-    ) returns (bool) {
+    ) external shielded returns (bool) {
         circuit {
             require_zero_if_inactive(active1, valIn1);
             bytes32 ownerPk = poseidon2(DOM_SPEND_PK, spendSk);
@@ -272,7 +272,7 @@ contract TestShieldedFRC34Token is IFRC34, IFRC34Escrow, IFRC165 {
         return true;
     }
 
-    shielded external function shieldedBurn(
+    function shieldedBurn(
         private bytes32 spendSk,
         private bool active1,
         private bytes32 tweak0,
@@ -301,7 +301,7 @@ contract TestShieldedFRC34Token is IFRC34, IFRC34Escrow, IFRC165 {
         bytes32 auxHash,
         bytes memory encryptedNotes,
         bytes memory zkProof
-    ) returns (bool) {
+    ) external shielded returns (bool) {
         circuit {
             require_zero_if_inactive(active1, valIn1);
             bytes32 ownerPk = poseidon2(DOM_SPEND_PK, spendSk);
@@ -341,7 +341,7 @@ contract TestShieldedFRC34Token is IFRC34, IFRC34Escrow, IFRC165 {
         return true;
     }
 
-    shielded external function shieldedMapCreate(
+    function shieldedMapCreate(
         private bytes32 spendSk,
         private bytes32 mapId,
         private bytes32 slotKey,
@@ -354,7 +354,7 @@ contract TestShieldedFRC34Token is IFRC34, IFRC34Escrow, IFRC165 {
         bytes32 auxHash,
         bytes memory encryptedEntry,
         bytes memory zkProof
-    ) returns (bool) {
+    ) external shielded returns (bool) {
         circuit {
             bytes32 ownerPk = poseidon2(DOM_SPEND_PK, spendSk);
             bytes32 mtag = poseidon2(DOM_FRC34_MAP, domainSep, mapId, slotKey);
@@ -374,7 +374,7 @@ contract TestShieldedFRC34Token is IFRC34, IFRC34Escrow, IFRC165 {
         return true;
     }
 
-    shielded external function shieldedMapUpdate(
+    function shieldedMapUpdate(
         private bytes32 spendSk,
         private bytes32 mapId,
         private bytes32 slotKey,
@@ -392,7 +392,7 @@ contract TestShieldedFRC34Token is IFRC34, IFRC34Escrow, IFRC165 {
         bytes32 auxHash,
         bytes memory encryptedEntry,
         bytes memory zkProof
-    ) returns (bool) {
+    ) external shielded returns (bool) {
         circuit {
             bytes32 ownerPk = poseidon2(DOM_SPEND_PK, spendSk);
             bytes32 mtag = poseidon2(DOM_FRC34_MAP, domainSep, mapId, slotKey);
@@ -416,7 +416,7 @@ contract TestShieldedFRC34Token is IFRC34, IFRC34Escrow, IFRC165 {
         return true;
     }
 
-    shielded external function shieldedDepositToEscrow(
+    function shieldedDepositToEscrow(
         private bytes32 spendSk,
         private bool active1,
         private bytes32 tweak0,
@@ -448,7 +448,7 @@ contract TestShieldedFRC34Token is IFRC34, IFRC34Escrow, IFRC165 {
         bytes32 auxHash,
         bytes memory encryptedNotes,
         bytes memory zkProof
-    ) returns (bool) {
+    ) external shielded returns (bool) {
         circuit {
             require_zero_if_inactive(active1, valIn1);
             bytes32 ownerPk = poseidon2(DOM_SPEND_PK, spendSk);
@@ -548,7 +548,7 @@ contract TestShieldedFRC34Token is IFRC34, IFRC34Escrow, IFRC165 {
         return true;
     }
 
-    shielded external function shieldedClaimFromEscrow(
+    function shieldedClaimFromEscrow(
         private bytes32 claimSecret,
         private bytes32 claimNonce,
         private bytes32 outMap0,
@@ -572,7 +572,7 @@ contract TestShieldedFRC34Token is IFRC34, IFRC34Escrow, IFRC165 {
         bytes32 auxHash,
         bytes memory encryptedNotes,
         bytes memory zkProof
-    ) returns (bool) {
+    ) external shielded returns (bool) {
         circuit {
             require(poseidon2(0x46545306, domainSep, claimSecret, claimNonce) == claimCommitment);
             require(poseidon2(0x46545307, domainSep, claimSecret, fromContractHash, claimCommitment) == claimNf);

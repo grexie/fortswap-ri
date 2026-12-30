@@ -29,7 +29,7 @@ contract FortSwapV3ShieldedPositionManager is IFRC165 {
         );
     }
 
-    shielded external function shieldedMint(
+    function shieldedMint(
         private bytes32 spendSk,
         private bytes32 positionSalt,
         private bytes32 actionNonce,
@@ -41,7 +41,7 @@ contract FortSwapV3ShieldedPositionManager is IFRC165 {
         uint64 deadlineMs,
         bytes memory rangeData,
         bytes memory zkProof
-    ) returns (uint256 amount0, uint256 amount1) {
+    ) external shielded returns (uint256 amount0, uint256 amount1) {
         circuit {
             bytes32 ownerPk = poseidon2(DOM_SPEND_PK, spendSk);
             require(poseidon2(0x46545304, domainSep, ownerPk, rangeHash, positionSalt) == positionCommitment);
@@ -61,7 +61,7 @@ contract FortSwapV3ShieldedPositionManager is IFRC165 {
         emit ShieldedV3Mint(pool, positionCommitment, actionNf, tickLower, tickUpper, liquidity, amount0, amount1);
     }
 
-    shielded external function shieldedBurn(
+    function shieldedBurn(
         private bytes32 spendSk,
         private bytes32 positionSalt,
         private bytes32 actionNonce,
@@ -75,7 +75,7 @@ contract FortSwapV3ShieldedPositionManager is IFRC165 {
         uint64 deadlineMs,
         bytes memory rangeData,
         bytes memory zkProof
-    ) returns (uint256 amount0, uint256 amount1) {
+    ) external shielded returns (uint256 amount0, uint256 amount1) {
         circuit {
             bytes32 ownerPk = poseidon2(DOM_SPEND_PK, spendSk);
             require(poseidon2(0x46545304, domainSep, ownerPk, rangeHash, positionSalt) == positionCommitment);
@@ -98,7 +98,7 @@ contract FortSwapV3ShieldedPositionManager is IFRC165 {
         emit ShieldedV3Burn(pool, positionCommitment, actionNf, tickLower, tickUpper, liquidity, amount0, amount1);
     }
 
-    shielded external function shieldedCollect(
+    function shieldedCollect(
         private bytes32 spendSk,
         private bytes32 positionSalt,
         private bytes32 actionNonce,
@@ -113,7 +113,7 @@ contract FortSwapV3ShieldedPositionManager is IFRC165 {
         uint64 deadlineMs,
         bytes memory rangeData,
         bytes memory zkProof
-    ) returns (uint128 amount0, uint128 amount1) {
+    ) external shielded returns (uint128 amount0, uint128 amount1) {
         circuit {
             bytes32 ownerPk = poseidon2(DOM_SPEND_PK, spendSk);
             require(poseidon2(0x46545304, domainSep, ownerPk, rangeHash, positionSalt) == positionCommitment);

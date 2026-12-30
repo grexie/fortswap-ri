@@ -39,7 +39,7 @@ interface IFortSwapVault {
     ///         no intermediate vault note; for FRC-20 treats `tokenClaimCommitment` as the direct `tag32` recipient).
     function poolDisburseToClaim(tag32 asset, bytes32 tokenClaimCommitment, uint128 amount) external returns (bool);
 
-    /// @notice Direct non-shielded deposit of contract-owned FRC-20 (including WFORT) into a target pool's vault balance.
+    /// @notice Direct non-shielded deposit of contract-owned FRC-20 (including WFORT) into the caller's own vault credit (`pool == msg.sender`).
     function depositDirectToPool(tag32 pool, tag32 asset, uint128 amount) external returns (bool);
 
     /// @notice Depositor-bound direct pool funding from an FRC-34Escrow receipt (prevents escrow front-running).
@@ -56,6 +56,7 @@ interface IFortSwapVault {
         uint64 refundAfterMs
     ) external returns (bool);
 
-    /// @notice Atomic push-deposit receiver for `IFRC20Push.transferAndCall` (solves per-contract scoped wallet tags).
+    /// @notice Atomic push-deposit receiver for `IFRC20Push.transferAndCall` / `consumeScopedPermitAndCall`
+    ///         requiring the 104-byte intent-bound funding envelope (legacy 32-byte unbound pool pushes are rejected).
     function onFRC20Received(tag32 from, uint256 amount, bytes memory data) external returns (bytes4);
 }
