@@ -13,12 +13,12 @@ import "../interfaces/IWFORT.for";
 ///           via `custody.accept()`.
 ///         - `withdraw(amount, sealedEnvelope)` and `withdrawFrom(owner, amount, sealedEnvelope)` burn WFORT
 ///           and emit a CSPRNG off-chain-sealed native FORT note via `custody.emitSealedOutput(amount, sealedEnvelope)`
-///           with canonical 1,332-byte layout and replay protection on both envelope hash and note commitment.
+///           with canonical 1,813-byte layout (`ML-KEM-1024`) and replay protection on both envelope hash and note commitment.
 ///         - Directly inherits `IFRC20` alongside `IWFORT`, `IFRC20Push`, and `IFRC2634ScopedPermit` so
 ///           `supportsInterface(0xb03c3088)` returns `true` for wallets and explorers.
 contract WFORT is IFRC20, IWFORT, IFRC20Push, IFRC2634ScopedPermit, IFRC165 {
     bytes4 private constant FRC20_RECEIVER_OK = bytes4(0x150b7a02);
-    uint256 private constant SEALED_ENVELOPE_BYTES = 1332;
+    uint256 private constant SEALED_ENVELOPE_BYTES = 1813;
 
     string public name;
     string public symbol;
@@ -180,6 +180,7 @@ contract WFORT is IFRC20, IWFORT, IFRC20Push, IFRC2634ScopedPermit, IFRC165 {
 
     function consumeScopedPermitAndCall(
         private bytes32 spendSk,
+        private bytes32 tagSalt,
         private bytes32 permitNonce,
         private uint128 remainingCap,
         bytes32 tokenOwnerTag,
@@ -189,7 +190,6 @@ contract WFORT is IFRC20, IWFORT, IFRC20Push, IFRC2634ScopedPermit, IFRC165 {
         bytes32 genesisDigest,
         bytes32 assetHash,
         bytes32 domainSep,
-        bytes32 zeroSalt,
         bytes32 permitDigest,
         bytes32 permitNf,
         uint128 maxAmount,
@@ -199,7 +199,7 @@ contract WFORT is IFRC20, IWFORT, IFRC20Push, IFRC2634ScopedPermit, IFRC165 {
         bytes memory zkProof
     ) external shielded returns (bool) {
         circuit {
-            bytes32 tagCtx = poseidon2(0x46540106, assetHash, zeroSalt);
+            bytes32 tagCtx = poseidon2(0x46540106, assetHash, tagSalt);
             require(poseidon2(0x46540107, spendSk, tagCtx) == tokenOwnerTag);
             bytes32 scopeHash = poseidon2(
                 0x46542606,
@@ -224,7 +224,6 @@ contract WFORT is IFRC20, IWFORT, IFRC20Push, IFRC2634ScopedPermit, IFRC165 {
         require(spender != tag32(0), "FRC2634: zero spender");
         require(spenderHash == crypto.poseidon2(spender), "FRC2634: spender mismatch");
         require(operationHash == crypto.poseidon2(callbackData), "FRC2634: operationHash mismatch");
-        require(zeroSalt == bytes32(0), "FRC2634: non-zero salt");
         require(block.timestamp <= expiryMs, "FRC2634: permit expired");
         require(amount > 0 && amount <= maxAmount, "FRC2634: invalid amount");
         require(!usedPermitNullifiers[permitNf], "FRC2634: permit already consumed");

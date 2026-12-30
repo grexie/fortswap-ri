@@ -24,3 +24,85 @@ fort-zk = { path = "../../fort/crates/fort-zk" }
 hex = "0.4"
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[profile.dev.package.fort-zk]
+opt-level = 3
+debug = false
+[profile.dev.package.p3-koala-bear]
+opt-level = 3
+debug = false
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.p3-poseidon2]
+opt-level = 3
+debug = false
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.p3-field]
+opt-level = 3
+debug = false
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.p3-dft]
+opt-level = 3
+debug = false
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.p3-fri]
+opt-level = 3
+debug = false
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.p3-merkle-tree]
+opt-level = 3
+debug = false
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.p3-matrix]
+opt-level = 3
+debug = false
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.p3-uni-stark]
+opt-level = 3
+debug = false
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.p3-batch-stark]
+opt-level = 3
+debug = false
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.p3-circuit]
+opt-level = 3
+debug = false
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.p3-circuit-prover]
+opt-level = 3
+debug = false
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.p3-poseidon2-circuit-air]
+opt-level = 3
+debug = false
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.p3-recursion]
+opt-level = 0
+debug = false
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.p3-symmetric]
+opt-level = 3
+debug = false
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.p3-blake3]
+opt-level = 3
+debug = false
+debug-assertions = false
+overflow-checks = false
+
+[profile.release.package.p3-recursion]
+opt-level = 0

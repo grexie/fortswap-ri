@@ -24,6 +24,7 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC20Push, IFRC165 {
     tag32 public vault;
     tag32 public token0;
     tag32 public token1;
+    bytes32 public genesisHash;
     bytes32 public domainSeparator;
 
     uint128 private reserve0;
@@ -62,17 +63,20 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC20Push, IFRC165 {
         unlocked = 1;
     }
 
-    constructor(tag32 _vault, tag32 _token0, tag32 _token1, uint64 _chainId) {
+    constructor(tag32 _vault, tag32 _token0, tag32 _token1, uint64 _chainId, bytes32 _genesisHash) {
         factory = msg.sender;
         vault = _vault;
         token0 = _token0;
         token1 = _token1;
         unlocked = 1;
         if (_chainId > 0) {
-            domainSeparator = crypto.poseidon2Compress(
+            require(_genesisHash != bytes32(0), "V2: zero genesisHash");
+            genesisHash = _genesisHash;
+            bytes32 baseDom = crypto.poseidon2Compress(
                 crypto.poseidon2(this.address),
                 crypto.poseidon2(_chainId)
             );
+            domainSeparator = crypto.poseidon2Compress(baseDom, crypto.poseidon2(_genesisHash));
         }
     }
 
@@ -236,6 +240,8 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC20Push, IFRC165 {
         uint64 deadlineMs,
         bytes32 outCm0,
         bytes32 outCm1,
+        bytes32 refundClaim0,
+        bytes32 refundClaim1,
         bytes32 auxHash,
         bytes memory encryptedNotes,
         bytes memory zkProof
@@ -246,6 +252,8 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC20Push, IFRC165 {
             require(mintedLiquidity == valOut0 + valOut1);
             bind(minLiquidity);
             bind(deadlineMs);
+            bind(refundClaim0);
+            bind(refundClaim1);
             bind(auxHash);
         }
 
@@ -267,8 +275,26 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC20Push, IFRC165 {
         uint256 amount1 = bal1 - uint256(_r1);
 
         bool feeOn = _mintFee(_r0, _r1);
+        uint256 prevSupply = totalSupply;
         uint256 actualLiquidity = _computeMintLiquidity(amount0, amount1, _r0, _r1);
         require(uint256(mintedLiquidity) <= actualLiquidity, "V2: minted exceeds actual");
+
+        if (prevSupply > 0) {
+            uint256 req0 = FixedPointMath.mulDivRoundingUp(uint256(mintedLiquidity), uint256(_r0), prevSupply);
+            uint256 req1 = FixedPointMath.mulDivRoundingUp(uint256(mintedLiquidity), uint256(_r1), prevSupply);
+            uint256 ex0 = amount0 > req0 ? amount0 - req0 : 0;
+            uint256 ex1 = amount1 > req1 ? amount1 - req1 : 0;
+            if (ex0 > 0) {
+                require(refundClaim0 != bytes32(0), "V2: zero refund0");
+                require(IFortSwapVault(vault).poolEmitShieldedClaim(token0, refundClaim0, uint128(ex0)), "V2: ref0 failed");
+            }
+            if (ex1 > 0) {
+                require(refundClaim1 != bytes32(0), "V2: zero refund1");
+                require(IFortSwapVault(vault).poolEmitShieldedClaim(token1, refundClaim1, uint128(ex1)), "V2: ref1 failed");
+            }
+            amount0 = req0;
+            amount1 = req1;
+        }
 
         totalSupply += uint256(mintedLiquidity);
         seenLpNotes[outCm0] = true;
@@ -276,7 +302,9 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC20Push, IFRC165 {
         lpNotes.insert(outCm0);
         lpNotes.insert(outCm1);
 
-        _update(bal0, bal1, _r0, _r1);
+        uint256 newBal0 = uint256(IFortSwapVault(vault).poolBalance(this.address, token0));
+        uint256 newBal1 = uint256(IFortSwapVault(vault).poolBalance(this.address, token1));
+        _update(newBal0, newBal1, _r0, _r1);
         if (feeOn) {
             kLast = uint256(reserve0) * uint256(reserve1);
         }

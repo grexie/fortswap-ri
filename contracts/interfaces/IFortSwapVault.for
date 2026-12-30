@@ -10,8 +10,8 @@ interface IFortSwapVault {
     function poolBalance(tag32 pool, tag32 asset) external view returns (uint128);
     function boundFundingKey(tag32 pool, tag32 asset, bytes32 intentHash) external pure returns (bytes32);
     function boundPoolFunding(tag32 pool, tag32 asset, bytes32 intentHash) external view returns (uint128);
-    function claimAmount(tag32 fromPool, bytes32 claimCommitment) external view returns (uint128);
-    function claimAsset(tag32 fromPool, bytes32 claimCommitment) external view returns (tag32);
+    function claimAmount(tag32 fromPool, tag32 asset, bytes32 claimCommitment) external view returns (uint128);
+    function claimAsset(tag32 fromPool, tag32 asset, bytes32 claimCommitment) external view returns (tag32);
     function merkleRoot() external view returns (bytes32);
     function nextLeafIndex() external view returns (uint64);
     function isValidRoot(bytes32 root) external view returns (bool);

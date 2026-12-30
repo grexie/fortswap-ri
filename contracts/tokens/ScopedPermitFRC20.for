@@ -134,6 +134,7 @@ contract ScopedPermitFRC20 is IFRC20, IFRC20Push, IFRC2634ScopedPermit, IFRC165 
     ///         `domainSep`, `genesisDigest`, and `permitNf` are all cryptographically pinned in the STARK.
     function consumeScopedPermitAndCall(
         private bytes32 spendSk,
+        private bytes32 tagSalt,
         private bytes32 permitNonce,
         private uint128 remainingCap,
         bytes32 tokenOwnerTag,
@@ -143,7 +144,6 @@ contract ScopedPermitFRC20 is IFRC20, IFRC20Push, IFRC2634ScopedPermit, IFRC165 
         bytes32 genesisDigest,
         bytes32 assetHash,
         bytes32 domainSep,
-        bytes32 zeroSalt,
         bytes32 permitDigest,
         bytes32 permitNf,
         uint128 maxAmount,
@@ -153,7 +153,7 @@ contract ScopedPermitFRC20 is IFRC20, IFRC20Push, IFRC2634ScopedPermit, IFRC165 
         bytes memory zkProof
     ) external shielded returns (bool) {
         circuit {
-            bytes32 tagCtx = poseidon2(0x46540106, assetHash, zeroSalt);
+            bytes32 tagCtx = poseidon2(0x46540106, assetHash, tagSalt);
             require(poseidon2(0x46540107, spendSk, tagCtx) == tokenOwnerTag);
             bytes32 scopeHash = poseidon2(
                 0x46542606,
@@ -178,7 +178,6 @@ contract ScopedPermitFRC20 is IFRC20, IFRC20Push, IFRC2634ScopedPermit, IFRC165 
         require(spender != tag32(0), "FRC2634: zero spender");
         require(spenderHash == crypto.poseidon2(spender), "FRC2634: spender mismatch");
         require(operationHash == crypto.poseidon2(callbackData), "FRC2634: operationHash mismatch");
-        require(zeroSalt == bytes32(0), "FRC2634: non-zero salt");
         require(block.timestamp <= expiryMs, "FRC2634: permit expired");
         require(amount > 0 && amount <= maxAmount, "FRC2634: invalid amount");
         require(!usedPermitNullifiers[permitNf], "FRC2634: permit already consumed");

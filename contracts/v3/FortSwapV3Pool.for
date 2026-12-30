@@ -87,6 +87,15 @@ contract FortSwapV3Pool is IFortSwapV3Pool, IFRC165 {
         _unlocked = 1;
     }
 
+    function _toUint128(uint256 x) internal pure returns (uint128) {
+        require(x <= uint256(type(uint128).max), "V3: u128 overflow");
+        return uint128(x);
+    }
+
+    function _checkDeadline(uint64 deadlineMs) internal view {
+        require(block.timestamp <= deadlineMs, "V3: EXP");
+    }
+
     constructor(tag32 _vault, tag32 _token0, tag32 _token1, uint32 _fee, int32 _tickSpacing, uint64 _chainId) {
         require(_token0 != tag32(0) && _token1 != tag32(0), "V3: zero token");
         require(_fee < 1000000 && _tickSpacing > 0, "V3: bad params");
@@ -335,8 +344,8 @@ contract FortSwapV3Pool is IFortSwapV3Pool, IFRC165 {
                 d0 = fg0 - pos.feeGrowthInside0LastX128;
                 d1 = fg1 - pos.feeGrowthInside1LastX128;
             }
-            pos.tokensOwed0 += uint128(FixedPointMath.mulDiv(d0, uint256(pos.liquidity), Q128));
-            pos.tokensOwed1 += uint128(FixedPointMath.mulDiv(d1, uint256(pos.liquidity), Q128));
+            pos.tokensOwed0 += _toUint128(FixedPointMath.mulDiv(d0, uint256(pos.liquidity), Q128));
+            pos.tokensOwed1 += _toUint128(FixedPointMath.mulDiv(d1, uint256(pos.liquidity), Q128));
         }
 
         pos.liquidity = FixedPointMath.addDelta(pos.liquidity, liquidityDelta);
@@ -371,33 +380,46 @@ contract FortSwapV3Pool is IFortSwapV3Pool, IFRC165 {
             } else {
                 amount0 = -FixedPointMath.toInt256(a0);
                 amount1 = -FixedPointMath.toInt256(a1);
-                pos.tokensOwed0 += uint128(a0);
-                pos.tokensOwed1 += uint128(a1);
+                pos.tokensOwed0 += _toUint128(a0);
+                pos.tokensOwed1 += _toUint128(a1);
             }
         }
         positions[positionKey] = pos;
     }
 
     function _verifyVaultFunding(bytes32 intentHash, uint256 req0, uint256 req1) internal {
-        IFortSwapVault(vault).consumeBoundFunding(token0, intentHash, uint128(req0));
-        IFortSwapVault(vault).consumeBoundFunding(token1, intentHash, uint128(req1));
+        uint128 r0 = _toUint128(req0);
+        uint128 r1 = _toUint128(req1);
+        if (r0 > 0) {
+            require(IFortSwapVault(vault).boundPoolFunding(this.address, token0, intentHash) >= r0, "V3: unbound0");
+            IFortSwapVault(vault).consumeBoundFunding(token0, intentHash, r0);
+        } else {
+            IFortSwapVault(vault).consumeBoundFunding(token0, intentHash, 0);
+        }
+        if (r1 > 0) {
+            require(IFortSwapVault(vault).boundPoolFunding(this.address, token1, intentHash) >= r1, "V3: unbound1");
+            IFortSwapVault(vault).consumeBoundFunding(token1, intentHash, r1);
+        } else {
+            IFortSwapVault(vault).consumeBoundFunding(token1, intentHash, 0);
+        }
         uint128 bal0 = IFortSwapVault(vault).poolBalance(this.address, token0);
         uint128 bal1 = IFortSwapVault(vault).poolBalance(this.address, token1);
         require(uint256(bal0) >= uint256(trackedReserve0) + req0, "V3: fund0");
         require(uint256(bal1) >= uint256(trackedReserve1) + req1, "V3: fund1");
-        trackedReserve0 += uint128(req0);
-        trackedReserve1 += uint128(req1);
+        trackedReserve0 += r0;
+        trackedReserve1 += r1;
     }
 
     function _positionKey(tag32 owner, bytes32 salt, int32 tickLower, int32 tickUpper) internal pure returns (bytes32) {
         return sha3(abi.encode(owner, salt, tickLower, tickUpper));
     }
 
-    function mint(bytes32 salt, int32 tickLower, int32 tickUpper, uint128 amount)
+    function mint(bytes32 salt, int32 tickLower, int32 tickUpper, uint128 amount, uint64 deadlineMs)
         external
         lock
         returns (uint256 amount0, uint256 amount1)
     {
+        _checkDeadline(deadlineMs);
         require(amount > 0 && amount <= uint128(type(int128).max), "V3: bad liq");
         bytes32 posKey = _positionKey(msg.sender, salt, tickLower, tickUpper);
         (int256 d0, int256 d1) = _modifyPosition(posKey, tickLower, tickUpper, int128(amount));
@@ -408,11 +430,12 @@ contract FortSwapV3Pool is IFortSwapV3Pool, IFRC165 {
         emit Mint(posKey, tickLower, tickUpper, amount, amount0, amount1);
     }
 
-    function burn(bytes32 salt, int32 tickLower, int32 tickUpper, uint128 amount)
+    function burn(bytes32 salt, int32 tickLower, int32 tickUpper, uint128 amount, uint64 deadlineMs)
         external
         lock
         returns (uint256 amount0, uint256 amount1)
     {
+        _checkDeadline(deadlineMs);
         require(amount <= uint128(type(int128).max), "V3: bad liq");
         bytes32 posKey = _positionKey(msg.sender, salt, tickLower, tickUpper);
         (int256 d0, int256 d1) = _modifyPosition(posKey, tickLower, tickUpper, -int128(amount));
@@ -460,11 +483,12 @@ contract FortSwapV3Pool is IFortSwapV3Pool, IFRC165 {
         emit Collect(posKey, tickLower, tickUpper, amount0, amount1);
     }
 
-    function collect(tag32 recipient, bytes32 salt, int32 tickLower, int32 tickUpper, uint128 amount0Requested, uint128 amount1Requested)
+    function collect(tag32 recipient, bytes32 salt, int32 tickLower, int32 tickUpper, uint128 amount0Requested, uint128 amount1Requested, uint64 deadlineMs)
         external
         lock
         returns (uint128 amount0, uint128 amount1)
     {
+        _checkDeadline(deadlineMs);
         require(recipient != tag32(0), "V3: zero to");
         bytes32 posKey = _positionKey(msg.sender, salt, tickLower, tickUpper);
         return _collectInternal(posKey, tickLower, tickUpper, amount0Requested, amount1Requested, 0, recipient, recipient, bytes32(0), bytes32(0));
@@ -479,8 +503,10 @@ contract FortSwapV3Pool is IFortSwapV3Pool, IFRC165 {
         int32 tickLower,
         int32 tickUpper,
         uint128 amount0Requested,
-        uint128 amount1Requested
+        uint128 amount1Requested,
+        uint64 deadlineMs
     ) external lock returns (uint128 amount0, uint128 amount1) {
+        _checkDeadline(deadlineMs);
         require(recipient0 != tag32(0) && recipient1 != tag32(0), "V3: zero to");
         bytes32 posKey = _positionKey(msg.sender, salt, tickLower, tickUpper);
         return _collectInternal(posKey, tickLower, tickUpper, amount0Requested, amount1Requested, 0, recipient0, recipient1, bytes32(0), bytes32(0));
@@ -493,8 +519,10 @@ contract FortSwapV3Pool is IFortSwapV3Pool, IFRC165 {
         uint128 amount0Requested,
         uint128 amount1Requested,
         bytes32 claimCommitment0,
-        bytes32 claimCommitment1
+        bytes32 claimCommitment1,
+        uint64 deadlineMs
     ) external lock returns (uint128 amount0, uint128 amount1) {
+        _checkDeadline(deadlineMs);
         bytes32 posKey = _positionKey(msg.sender, salt, tickLower, tickUpper);
         return _collectInternal(posKey, tickLower, tickUpper, amount0Requested, amount1Requested, 1, tag32(0), tag32(0), claimCommitment0, claimCommitment1);
     }
@@ -507,8 +535,10 @@ contract FortSwapV3Pool is IFortSwapV3Pool, IFRC165 {
         uint128 amount0Requested,
         uint128 amount1Requested,
         bytes32 toOrClaim0,
-        bytes32 toOrClaim1
+        bytes32 toOrClaim1,
+        uint64 deadlineMs
     ) external lock returns (uint128 amount0, uint128 amount1) {
+        _checkDeadline(deadlineMs);
         bytes32 posKey = _positionKey(msg.sender, salt, tickLower, tickUpper);
         return _collectInternal(posKey, tickLower, tickUpper, amount0Requested, amount1Requested, 2, tag32(0), tag32(0), toOrClaim0, toOrClaim1);
     }
@@ -613,14 +643,14 @@ contract FortSwapV3Pool is IFortSwapV3Pool, IFRC165 {
     ) internal {
         if (zeroForOne) {
             if (amount1 < 0) {
-                uint128 out1 = uint128(uint256(-amount1));
+                uint128 out1 = _toUint128(uint256(-amount1));
                 _disburseLeg(payoutMode, token1, recipient, claimCommitment, out1);
                 trackedReserve1 -= out1;
             }
             if (amount0 > 0) { _verifyVaultFunding(intentHash, uint256(amount0), 0); }
         } else {
             if (amount0 < 0) {
-                uint128 out0 = uint128(uint256(-amount0));
+                uint128 out0 = _toUint128(uint256(-amount0));
                 _disburseLeg(payoutMode, token0, recipient, claimCommitment, out0);
                 trackedReserve0 -= out0;
             }
@@ -629,11 +659,12 @@ contract FortSwapV3Pool is IFortSwapV3Pool, IFRC165 {
         emit Swap(msg.sender, amount0, amount1, _sqrtPriceX96, liquidity, _tick);
     }
 
-    function swap(tag32 recipient, bool zeroForOne, int256 amountSpecified, uint256 sqrtPriceLimitX96)
+    function swap(tag32 recipient, bool zeroForOne, int256 amountSpecified, uint256 sqrtPriceLimitX96, uint64 deadlineMs)
         external
         lock
         returns (int256 amount0, int256 amount1)
     {
+        _checkDeadline(deadlineMs);
         require(recipient != tag32(0), "V3: zero to");
         (amount0, amount1) = _executeSwap(zeroForOne, amountSpecified, sqrtPriceLimitX96);
         bytes32 ih = crypto.poseidon2(abi.encode(uint8(2), recipient, zeroForOne, amountSpecified, sqrtPriceLimitX96));
@@ -644,8 +675,10 @@ contract FortSwapV3Pool is IFortSwapV3Pool, IFRC165 {
         bytes32 claimCommitment,
         bool zeroForOne,
         int256 amountSpecified,
-        uint256 sqrtPriceLimitX96
+        uint256 sqrtPriceLimitX96,
+        uint64 deadlineMs
     ) external lock returns (int256 amount0, int256 amount1) {
+        _checkDeadline(deadlineMs);
         require(claimCommitment != bytes32(0), "V3: zero claim");
         (amount0, amount1) = _executeSwap(zeroForOne, amountSpecified, sqrtPriceLimitX96);
         bytes32 ih = crypto.poseidon2(abi.encode(uint8(3), claimCommitment, zeroForOne, amountSpecified, sqrtPriceLimitX96));
@@ -657,8 +690,10 @@ contract FortSwapV3Pool is IFortSwapV3Pool, IFRC165 {
         bytes32 toOrClaim,
         bool zeroForOne,
         int256 amountSpecified,
-        uint256 sqrtPriceLimitX96
+        uint256 sqrtPriceLimitX96,
+        uint64 deadlineMs
     ) external lock returns (int256 amount0, int256 amount1) {
+        _checkDeadline(deadlineMs);
         require(toOrClaim != bytes32(0), "V3: zero claim");
         (amount0, amount1) = _executeSwap(zeroForOne, amountSpecified, sqrtPriceLimitX96);
         bytes32 ih = crypto.poseidon2(abi.encode(uint8(4), toOrClaim, zeroForOne, amountSpecified, sqrtPriceLimitX96));

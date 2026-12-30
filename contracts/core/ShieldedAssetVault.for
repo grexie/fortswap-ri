@@ -51,7 +51,7 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
     mapping(bytes32 => bytes32) private boundRef;
     mapping(bytes32 => uint64) private boundExp;
 
-    /// 1-to-1 unique shielded payout claims scoped by `poseidon2Compress(poseidon2(fromPool), claimCommitment)`.
+    /// 1-to-1 unique shielded payout claims scoped by `sha3(abi.encode(fromPool, asset, claimCommitment))`.
     mapping(bytes32 => tag32) private claimAss;
     mapping(bytes32 => uint128) private claimAmt;
     mapping(bytes32 => bool) private claimUsed;
@@ -182,8 +182,8 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
         );
     }
 
-    function _claimKey(tag32 fromPool, bytes32 claimCommitment) internal pure returns (bytes32) {
-        return crypto.poseidon2Compress(crypto.poseidon2(fromPool), claimCommitment);
+    function _claimKey(tag32 fromPool, tag32 asset, bytes32 claimCommitment) internal pure returns (bytes32) {
+        return sha3(abi.encode(fromPool, asset, claimCommitment));
     }
 
     function _checkOut2(
@@ -232,17 +232,17 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
         return boundAmt[_boundKey(pool, asset, intentHash)];
     }
 
-    function claimAmount(tag32 fromPool, bytes32 claimCommitment) external view returns (uint128) {
-        return claimAmt[_claimKey(fromPool, claimCommitment)];
+    function claimAmount(tag32 fromPool, tag32 asset, bytes32 claimCommitment) external view returns (uint128) {
+        return claimAmt[_claimKey(fromPool, asset, claimCommitment)];
     }
 
-    function claimAsset(tag32 fromPool, bytes32 claimCommitment) external view returns (tag32) {
-        return claimAss[_claimKey(fromPool, claimCommitment)];
+    function claimAsset(tag32 fromPool, tag32 asset, bytes32 claimCommitment) external view returns (tag32) {
+        return claimAss[_claimKey(fromPool, asset, claimCommitment)];
     }
 
     function _openClaim(tag32 fromPool, tag32 asset, bytes32 claimCommitment, uint128 amount) internal {
         require(claimCommitment != bytes32(0) && amount > 0, "Vault: bad claim");
-        bytes32 ck = _claimKey(fromPool, claimCommitment);
+        bytes32 ck = _claimKey(fromPool, asset, claimCommitment);
         if (claimUsed[ck]) {
             require(claimAmt[ck] > 0 && claimAss[ck] == asset, "Vault: claim used");
             claimAmt[ck] += amount;
@@ -266,7 +266,7 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
         require(refundAfterMs > block.timestamp, "Vault: expired refund");
         bytes32 bk = _boundKey(pool, asset, intentHash);
         require(!boundUsed[bk] && boundAmt[bk] == 0, "Vault: bound used");
-        require(!claimUsed[_claimKey(tag32(bk), refundClaim)], "Vault: refund used");
+        require(!claimUsed[_claimKey(tag32(bk), asset, refundClaim)], "Vault: refund used");
         boundUsed[bk] = true;
         boundAmt[bk] = amount;
         boundRef[bk] = refundClaim;
@@ -354,6 +354,7 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
     ///         and mints two unlinkable shielded Vault notes in one atomic transaction.
     function shieldDepositFRC20WithTagProof(
         private bytes32 spendSk,
+        private bytes32 tagSalt,
         private bytes32 outStealth0,
         private bytes32 outBlind0,
         private uint128 valOut0,
@@ -363,7 +364,6 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
         tag32 asset,
         bytes32 assetHash,
         bytes32 tokenOwnerTag,
-        bytes32 zeroSalt,
         bytes32 domainSep,
         uint64 expiryMs,
         uint128 amount,
@@ -374,7 +374,7 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
         bytes memory zkProof
     ) external shielded returns (bool) {
         circuit {
-            bytes32 tagCtx = poseidon2(0x46540106, assetHash, zeroSalt);
+            bytes32 tagCtx = poseidon2(0x46540106, assetHash, tagSalt);
             require(poseidon2(0x46540107, spendSk, tagCtx) == tokenOwnerTag);
             require(poseidon2(0x46545301, domainSep, assetHash, outStealth0, valOut0, outBlind0) == outCm0);
             require(poseidon2(0x46545301, domainSep, assetHash, outStealth1, valOut1, outBlind1) == outCm1);
@@ -387,7 +387,7 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
         _enter();
         require(auxHash == crypto.poseidon2(encryptedNotes), "Vault: aux");
         _checkOut2(domainSep, outCm0, outCm1);
-        require(assetHash == crypto.poseidon2(asset) && zeroSalt == bytes32(0), "Vault: tag");
+        require(assetHash == crypto.poseidon2(asset), "Vault: tag");
         require(block.timestamp <= expiryMs && amount > 0, "Vault: exp/amt");
 
         require(_resolveKind(asset) == KIND_FRC20, "Vault: not FRC20");
@@ -459,9 +459,10 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
         tag32 target = msg.sender;
         bytes32 bk = _boundKey(target, asset, intentHash);
         uint128 funded = boundAmt[bk];
-        if (funded == 0) {
+        if (funded == 0 && (requiredAmount == 0 || requiredAmount == type(uint128).max)) {
             return 0;
         }
+        require(funded > 0 && block.timestamp < boundExp[bk], "Vault: bound expired");
         bytes32 rClaim = boundRef[bk];
         boundAmt[bk] = 0;
         boundRef[bk] = bytes32(0);
@@ -764,6 +765,7 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
         private uint128 valOut1,
         tag32 fromPool,
         bytes32 fromPoolHash,
+        tag32 asset,
         bytes32 domainSep,
         bytes32 assetHash,
         bytes32 claimCommitment,
@@ -777,11 +779,12 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
     ) external shielded returns (bool) {
         circuit {
             require(poseidon2(0x46545306, domainSep, claimSecret, claimNonce) == claimCommitment);
-            require(poseidon2(0x46545307, domainSep, claimSecret, fromPoolHash, claimCommitment) == claimNf);
+            require(poseidon2(0x46545307, domainSep, claimSecret, fromPoolHash, assetHash, claimCommitment) == claimNf);
             require(poseidon2(0x46545301, domainSep, assetHash, outStealth0, valOut0, outBlind0) == outCm0);
             require(poseidon2(0x46545301, domainSep, assetHash, outStealth1, valOut1, outBlind1) == outCm1);
             require(amount == valOut0 + valOut1);
             bind(fromPool);
+            bind(asset);
             bind(auxHash);
         }
 
@@ -789,10 +792,10 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
         require(auxHash == crypto.poseidon2(encryptedNotes), "Vault: aux");
         _checkOut2(domainSep, outCm0, outCm1);
         require(fromPool != tag32(0) && fromPoolHash == crypto.poseidon2(fromPool), "Vault: pool");
-        bytes32 ck = _claimKey(fromPool, claimCommitment);
+        require(asset != tag32(0) && assetHash == crypto.poseidon2(asset), "Vault: asset");
+        bytes32 ck = _claimKey(fromPool, asset, claimCommitment);
         uint128 owed = claimAmt[ck];
-        tag32 asset = claimAss[ck];
-        require(owed > 0 && owed == amount && assetHash == crypto.poseidon2(asset), "Vault: claim");
+        require(owed > 0 && owed == amount && claimAss[ck] == asset, "Vault: claim");
 
         notes.nullify(claimNf);
         claimAmt[ck] = 0;

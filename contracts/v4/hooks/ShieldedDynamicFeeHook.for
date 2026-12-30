@@ -14,6 +14,7 @@ import "../../interfaces/IFortSwapV4.for";
 contract ShieldedDynamicFeeHook is IHooks, IFRC165 {
     uint32 private constant OVERRIDE_FEE_FLAG = 0x400000;
     uint64 public constant DECAY_STEP_MS = 10000;
+    uint256 public constant MIN_ACTIVITY_SWAP_AMOUNT = 100;
 
     tag32 public poolManager;
     uint32 public baseFee;
@@ -119,14 +120,32 @@ contract ShieldedDynamicFeeHook is IHooks, IFRC165 {
         bytes32 poolId,
         bool,
         int256,
-        int256,
-        int256,
+        int256 delta0,
+        int256 delta1,
         bytes memory
     ) external onlyPoolManager returns (bytes4) {
-        uint64 act = _decayedActivity(poolId);
+        uint256 abs0 = delta0 < 0 ? uint256(-delta0) : uint256(delta0);
+        uint256 abs1 = delta1 < 0 ? uint256(-delta1) : uint256(delta1);
+        if (abs0 < MIN_ACTIVITY_SWAP_AMOUNT && abs1 < MIN_ACTIVITY_SWAP_AMOUNT) {
+            return IHooks.afterSwap.selector;
+        }
+        uint64 act = poolActivity[poolId];
+        uint64 lastTs = lastSwapTimestampMs[poolId];
+        if (act > 0 && lastTs > 0 && block.timestamp > lastTs) {
+            uint64 decay = (block.timestamp - lastTs) / DECAY_STEP_MS;
+            if (decay >= act) {
+                act = 0;
+                lastTs = block.timestamp;
+            } else {
+                act -= decay;
+                lastTs += decay * DECAY_STEP_MS;
+            }
+        } else if (act == 0) {
+            lastTs = block.timestamp;
+        }
         uint64 maxSteps = surchargePerSwap > 0 ? (uint64(maxFee - baseFee) / uint64(surchargePerSwap)) + 1 : 0;
         poolActivity[poolId] = act < maxSteps ? (act + 1) : maxSteps;
-        lastSwapTimestampMs[poolId] = block.timestamp;
+        lastSwapTimestampMs[poolId] = lastTs;
         poolSwapCount[poolId] += 1;
         return IHooks.afterSwap.selector;
     }

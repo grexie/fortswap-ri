@@ -36,7 +36,6 @@ interface IFRC2634ScopedPermit {
         bytes32 genesisDigest,
         bytes32 assetHash,
         bytes32 domainSep,
-        bytes32 zeroSalt,
         bytes32 permitDigest,
         bytes32 permitNf,
         uint128 maxAmount,

@@ -15,15 +15,15 @@ interface IFortSwapV3Pool {
     function feeGrowthGlobal1X128() external view returns (uint256);
 
     function initialize(uint256 sqrtPriceX96) external;
-    function mint(bytes32 salt, int32 tickLower, int32 tickUpper, uint128 amount) external returns (uint256 amount0, uint256 amount1);
-    function burn(bytes32 salt, int32 tickLower, int32 tickUpper, uint128 amount) external returns (uint256 amount0, uint256 amount1);
-    function collect(tag32 recipient, bytes32 salt, int32 tickLower, int32 tickUpper, uint128 amount0Requested, uint128 amount1Requested) external returns (uint128 amount0, uint128 amount1);
-    function collectTo(tag32 recipient0, tag32 recipient1, bytes32 salt, int32 tickLower, int32 tickUpper, uint128 amount0Requested, uint128 amount1Requested) external returns (uint128 amount0, uint128 amount1);
-    function collectToShieldedClaim(bytes32 salt, int32 tickLower, int32 tickUpper, uint128 amount0Requested, uint128 amount1Requested, bytes32 claimCommitment0, bytes32 claimCommitment1) external returns (uint128 amount0, uint128 amount1);
-    function collectToTokenClaims(bytes32 salt, int32 tickLower, int32 tickUpper, uint128 amount0Requested, uint128 amount1Requested, bytes32 toOrClaim0, bytes32 toOrClaim1) external returns (uint128 amount0, uint128 amount1);
-    function swap(tag32 recipient, bool zeroForOne, int256 amountSpecified, uint256 sqrtPriceLimitX96) external returns (int256 amount0, int256 amount1);
-    function swapToShieldedClaim(bytes32 claimCommitment, bool zeroForOne, int256 amountSpecified, uint256 sqrtPriceLimitX96) external returns (int256 amount0, int256 amount1);
-    function swapToTokenClaim(bytes32 toOrClaim, bool zeroForOne, int256 amountSpecified, uint256 sqrtPriceLimitX96) external returns (int256 amount0, int256 amount1);
+    function mint(bytes32 salt, int32 tickLower, int32 tickUpper, uint128 amount, uint64 deadlineMs) external returns (uint256 amount0, uint256 amount1);
+    function burn(bytes32 salt, int32 tickLower, int32 tickUpper, uint128 amount, uint64 deadlineMs) external returns (uint256 amount0, uint256 amount1);
+    function collect(tag32 recipient, bytes32 salt, int32 tickLower, int32 tickUpper, uint128 amount0Requested, uint128 amount1Requested, uint64 deadlineMs) external returns (uint128 amount0, uint128 amount1);
+    function collectTo(tag32 recipient0, tag32 recipient1, bytes32 salt, int32 tickLower, int32 tickUpper, uint128 amount0Requested, uint128 amount1Requested, uint64 deadlineMs) external returns (uint128 amount0, uint128 amount1);
+    function collectToShieldedClaim(bytes32 salt, int32 tickLower, int32 tickUpper, uint128 amount0Requested, uint128 amount1Requested, bytes32 claimCommitment0, bytes32 claimCommitment1, uint64 deadlineMs) external returns (uint128 amount0, uint128 amount1);
+    function collectToTokenClaims(bytes32 salt, int32 tickLower, int32 tickUpper, uint128 amount0Requested, uint128 amount1Requested, bytes32 toOrClaim0, bytes32 toOrClaim1, uint64 deadlineMs) external returns (uint128 amount0, uint128 amount1);
+    function swap(tag32 recipient, bool zeroForOne, int256 amountSpecified, uint256 sqrtPriceLimitX96, uint64 deadlineMs) external returns (int256 amount0, int256 amount1);
+    function swapToShieldedClaim(bytes32 claimCommitment, bool zeroForOne, int256 amountSpecified, uint256 sqrtPriceLimitX96, uint64 deadlineMs) external returns (int256 amount0, int256 amount1);
+    function swapToTokenClaim(bytes32 toOrClaim, bool zeroForOne, int256 amountSpecified, uint256 sqrtPriceLimitX96, uint64 deadlineMs) external returns (int256 amount0, int256 amount1);
 }
 
 interface IFortSwapV3Factory {

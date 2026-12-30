@@ -1,6 +1,6 @@
-# `ShieldedAssetVault` Encrypted Note Format & Event Commitment Ordering (`FSV\x01`)
+# `ShieldedAssetVault` Encrypted Note Format & Event Commitment Ordering (`FSV\x02`)
 
-This specification defines the canonical client-side note encryption format (`FSV\x01`) and exact
+This specification defines the canonical client-side note encryption format (`FSV\x02`, `ML-KEM-1024`) and exact
 commitment/event layouts for `ShieldedAssetVault` (`contracts/core/ShieldedAssetVault.for`) so any
 wallet (including Honeypot) can deterministically reconstruct the depth-20 KoalaBear Poseidon2
 Merkle tree from `/logs`, trial-decrypt owned multi-asset vault notes after clearing browser storage,
@@ -19,34 +19,34 @@ All domain separators are strictly `< KOALABEAR_MODULUS (0x7f000001)`:
 - `noteCommitment = Poseidon2Sponge(0x46545301, [domainSeparator, assetHash, stealth, limbs5_pad8(value_u128), blinding])` (`DOM_FS_NOTE`)
 - `noteNullifier = Poseidon2Sponge(0x46545302, [domainSeparator, spendSk, noteCommitment])` (`DOM_FS_NF`)
 - `claimCommitment = Poseidon2Sponge(0x46545306, [domainSeparator, claimSecret, claimNonce])` (`DOM_FS_CLAIM`)
-- `claimNullifier = Poseidon2Sponge(0x46545307, [domainSeparator, claimSecret, fromPoolHash, claimCommitment])` (`DOM_FS_CLAIM_NF`, scoped by `fromPoolHash = Poseidon2HashBytes(fromPool)`)
-- **Bound-funding refund scoping:** Refunds opened by `consumeBoundFunding` (surplus) or `refundExpiredBoundFunding` (expired unconsumed intent) are scoped strictly under `fromPool = tag32(boundFundingKey(target, asset, intentHash))` (emitted as `pool` in `ShieldedClaimOpened`), preventing any cross-asset or cross-intent refund claim poisoning. Query `claimAmount(fromPool, claimCommitment)` and `claimAsset(fromPool, claimCommitment)` before proving `shieldedClaimToNote`.
+- `claimNullifier = Poseidon2Sponge(0x46545307, [domainSeparator, claimSecret, fromPoolHash, assetHash, claimCommitment])` (`DOM_FS_CLAIM_NF`, scoped by `fromPoolHash = Poseidon2HashBytes(fromPool)` and `assetHash = Poseidon2HashBytes(asset)`)
+- **Bound-funding refund scoping:** Refunds opened by `consumeBoundFunding` (surplus) or `refundExpiredBoundFunding` (expired unconsumed intent) are scoped strictly under `fromPool = tag32(boundFundingKey(target, asset, intentHash))` (emitted as `pool` in `ShieldedClaimOpened`) and `asset`, preventing any cross-asset or cross-intent refund claim poisoning. Query `claimAmount(fromPool, asset, claimCommitment)` and `claimAsset(fromPool, asset, claimCommitment)` before proving `shieldedClaimToNote`.
 
 `auxHash = Poseidon2HashBytes(encryptedNotes)` binds the exact ciphertext payload inside every
 `ShieldedAssetVault` STARK proof.
 
 > **On-Chain Framing & Privacy Note (`SWAP-016`):** `ShieldedAssetVault` binds `auxHash == crypto.poseidon2(encryptedNotes)`
-> inside the STARK proof but does not parse `FSV\x01` ciphertexts on-chain. Wallets MUST validate slot lengths (`1236 * N`),
-> `"FSV\x01"` headers, MAC tags, and reconstructed note commitments during scanning. Because on-chain AMM events disclose
+> inside the STARK proof but does not parse `FSV\x02` ciphertexts on-chain. Wallets MUST validate slot lengths (`1716 * N`),
+> `"FSV\x02"` headers, MAC tags, and reconstructed note commitments during scanning. Because on-chain AMM events disclose
 > trade amounts and asset addresses, privacy-conscious wallets should default to B3 Vault notes with split denominations,
 > rotated `positionSalt`s on V3/V4 LP re-entry, and FIP-103 relayers.
 
 ---
 
-## 2. `encryptedNotes` Wire Format (`FSV\x01`)
+## 2. `encryptedNotes` Wire Format (`FSV\x02`)
 
-`encryptedNotes` is the direct concatenation of `N` fixed-size **1,236-byte** encrypted note slots
+`encryptedNotes` is the direct concatenation of `N` fixed-size **1,716-byte** encrypted note slots
 (`N = 2` for two-output events; `N = 1` for single-change events). Slot `i` corresponds strictly to
 output commitment `i` emitted in the same event.
 
-### Single `FSV\x01` Slot Layout (`1,236` bytes total)
+### Single `FSV\x02` Slot Layout (`1,716` bytes total)
 
 | Offset | Length | Field | Description |
 |---:|---:|---|---|
-| `0` | `4` | `magic` | ASCII `"FSV\x01"` (`0x46, 0x53, 0x56, 0x01`) |
-| `4` | `1088` | `kem_ct` | Fresh ML-KEM-768 encapsulation to recipient's `viewing_ek` (`sharedSecret` = 32 bytes) |
-| `1092` | `112` | `ciphertext` | `plaintext XOR SHAKE256("fort:fsv:note-enc:v1:" \|\| sharedSecret \|\| kem_ct, 112)` |
-| `1204` | `32` | `mac` | `SHA3-256("fort:fsv:note-mac:v1:" \|\| sharedSecret \|\| kem_ct \|\| ciphertext)` |
+| `0` | `4` | `magic` | ASCII `"FSV\x02"` (`0x46, 0x53, 0x56, 0x02`) |
+| `4` | `1568` | `kem_ct` | Fresh ML-KEM-1024 encapsulation to recipient's `viewing_ek` (`sharedSecret` = 32 bytes) |
+| `1572` | `112` | `ciphertext` | `plaintext XOR SHAKE256("fort:fsv:note-enc:v2:" \|\| sharedSecret \|\| kem_ct, 112)` |
+| `1684` | `32` | `mac` | `SHA3-256("fort:fsv:note-mac:v2:" \|\| sharedSecret \|\| kem_ct \|\| ciphertext)` |
 
 ### Decrypted Plaintext Layout (`112` bytes total)
 
@@ -59,11 +59,11 @@ output commitment `i` emitted in the same event.
 
 ### Trial Decryption & Verification Algorithm
 
-For each 1,236-byte slot `slotIndex` in `encryptedNotes`:
-1. Verify `slot[0..4] == "FSV\x01"`.
-2. Decapsulate `sharedSecret = ML-KEM-768.decapsulate(kem_ct, viewing_dk)`.
-3. Verify `mac == SHA3-256("fort:fsv:note-mac:v1:" || sharedSecret || kem_ct || ciphertext)` in constant time.
-4. Decrypt `plaintext = ciphertext XOR SHAKE256("fort:fsv:note-enc:v1:" || sharedSecret || kem_ct, 112)`.
+For each 1,716-byte slot `slotIndex` in `encryptedNotes`:
+1. Verify `slot[0..4] == "FSV\x02"`.
+2. Decapsulate `sharedSecret = ML-KEM-1024.decapsulate(kem_ct, viewing_dk)`.
+3. Verify `mac == SHA3-256("fort:fsv:note-mac:v2:" || sharedSecret || kem_ct || ciphertext)` in constant time.
+4. Decrypt `plaintext = ciphertext XOR SHAKE256("fort:fsv:note-enc:v2:" || sharedSecret || kem_ct, 112)`.
 5. Extract `(asset, tweak, blinding, value)`.
 6. Compute `assetHash = Poseidon2HashBytes(asset)`, `stealth = P(0x46543401, ownerPk, tweak)`, and
    `computedCm = P(0x46545301, domainSeparator, assetHash, stealth, limbs5_pad8(value), blinding)`.

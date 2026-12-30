@@ -12,13 +12,14 @@ import "./IFRC20.for";
 ///           (`custody.accept()`).
 ///         - `withdraw` and `withdrawFrom` burn WFORT and emit a fresh shielded FORT note via
 ///           `custody.emitSealedOutput(amount, sealedEnvelope)` where `sealedEnvelope` MUST follow
-///           the canonical 1,332-byte fixed FIP-115 wire layout:
+///           the canonical 1,813-byte fixed FIP-115 / FIP-118 (`ML-KEM-1024`) wire layout:
 ///             `[0..32]     stealth_pk_hash` (32 bytes, canonical KoalaBear digest)
 ///             `[32..64]    blinding`        (32 bytes)
-///             `[64..1152]  kem_ciphertext`  (1,088 bytes, ML-KEM-768 ciphertext)
-///             `[1152..1156] ephemeral_tag`  (4 bytes)
-///             `[1156..1188] mac`            (32 bytes, SHA3-256 note MAC)
-///             `[1188..1332] ciphertext`     (144 bytes, SHAKE256-CTR encrypted note plaintext)
+///             `[64..65]    kem_alg`         (1 byte, `0x02` = ML-KEM-1024)
+///             `[65..1633]  kem_ciphertext`  (1,568 bytes, ML-KEM-1024 ciphertext)
+///             `[1633..1637] ephemeral_tag`  (4 bytes)
+///             `[1637..1669] mac`            (32 bytes, SHA3-256 note MAC)
+///             `[1669..1813] ciphertext`     (144 bytes, SHAKE256-CTR encrypted note plaintext)
 ///         - Solvency invariant: `custody.balances().reserved == 0 && custody.balances().total >= totalSupply && custody.balances().free >= totalSupply`
 ///           at every state transition (tolerant of accidental pre-deploy funding or validator tips).
 interface IWFORT is IFRC20 {

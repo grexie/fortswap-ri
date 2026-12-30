@@ -1,6 +1,6 @@
 # FortSwap RI — Shielded Uniswap V2 / V3 / V4 Reference Implementation for Fortitude
 
-**FortSwap RI** is the canonical open-source reference implementation of **Shielded Uniswap V2, V3, and V4** written in **Forlica (`.for`)** for the **Fortitude (`FORT`)** deterministic integer-only Solid Wasm blockchain (`wasm32-wasip2`, Protocol V16 / `v0.8.9`).
+**FortSwap RI** is the canonical open-source reference implementation of **Shielded Uniswap V2, V3, and V4** written in **Forlica (`.for`)** for the **Fortitude (`FORT`)** deterministic integer-only Solid Wasm blockchain (`wasm32-wasip2`, Protocol V17 / `v0.9.0`).
 
 Every contract compiles cleanly via `forc >= 0.8.9 --storage slots` to **`<= 65,536` bytes (`64 KiB`)** with **zero floating-point opcodes**, **post-quantum Plonky3 KoalaBear + Poseidon2-16 `FIP-114` Level 2 ZK-STARKs**, **`FORTCLN1` factory cloning**, and universal settlement across **any `FRC-20`, `FRC-34`, or wrapped native `FORT` (`WFORT`, `FIP-115`) pair**.
 
@@ -77,7 +77,7 @@ FortSwap supports **every pair combination** (`FRC-20 / FRC-20`, `FRC-20 / FRC-3
 | `DOM_FS_LP_V2` | `0x4654_5303` | Shielded V2 LP note commitment in `FortSwapV2Pair.lpNotes` |
 | `DOM_FS_POS_V3` | `0x4654_5304` | Shielded V3/V4 concentrated position commitment: `P2Sponge(DOM_FS_POS_V3, domainSep, ownerPk, rangeHash, salt)` |
 | `DOM_FS_CLAIM` | `0x4654_5306` | Unlinkable 1-to-1 payout claim: `P2Sponge(DOM_FS_CLAIM, domainSep, claimSecret, claimNonce)` |
-| `DOM_FS_CLAIM_NF` | `0x4654_5307` | Scoped claim redemption nullifier: `P2Sponge(DOM_FS_CLAIM_NF, domainSep, claimSecret, fromContractHash, claimCommitment)` |
+| `DOM_FS_CLAIM_NF` | `0x4654_5307` | Scoped claim redemption nullifier: `P2Sponge(DOM_FS_CLAIM_NF, domainSep, claimSecret, fromContractHash, [assetHash,] claimCommitment)` |
 | `DOM_FS_ESC_DEP` | `0x4654_5309` | Depositor-bound FRC-34 escrow deposit commitment |
 | `DOM_FS_ESC_DEP_NF` | `0x4654_530A` | Depositor-bound FRC-34 escrow deposit consumption nullifier |
 | `DOM_ROUTER_TAG_NF` | `0x4654_5201` | Single-use `FortSwapV2Router.depositFRC20WithTagProof` nullifier (`domainSep`, `spendSk`, `depositNonce`) |
@@ -98,7 +98,7 @@ FortSwap supports **every pair combination** (`FRC-20 / FRC-20`, `FRC-20 / FRC-3
 | `ShieldedAssetVault` | `contracts/core/ShieldedAssetVault.for` | 7 | Unified multi-asset shielded note tree (`specs/VAULT-NOTES.md`, `genesisHash`-bound `domainSeparator`), `nonReentrant`, single-use intent-bound MEV-safe pool funding (`shieldedFundPool`, `consumeBoundFunding`, `refundExpiredBoundFunding` scoped under `tag32(boundFundingKey)`), `claimAmount`/`claimAsset`, scoped `(fromPool, claimCommitment)` claims, & `poolDisburseToClaim` |
 | `FortSwapV2Pair` | `contracts/v2/FortSwapV2Pair.for` | 3 | 512-bit constant-product `x*y=k`, 0.30% fee, UQ112x112 TWAP, `IFRC20Push`, flash swaps, `burnTo`, `burnToClaims`, `swapToTokenClaim`, shielded LP Merkle tree with circuit-bound slippage & deadlines |
 | `FortSwapV2Factory` | `contracts/v2/FortSwapV2Factory.for` | 0 | Permissionless `FORTCLN1` `cloneContract` V2 pair deployer (rejects raw `tag32(0)`, enforces `IFortSwapV2FeeReceiver` opt-in on `setFeeTo`) |
-| `FortSwapV2Router` | `contracts/v2/FortSwapV2Router.for` | 1 (`depositFRC20WithTagProof`) | Atomic V2 router (`constructor(factory, vault, wfort)`): `WFORT` native wrap/unwrap (`addLiquidityFORT`, `swapExactTokensForFORT`, `removeLiquidityFORT`, `withdrawCreditAsFORT`), shorter FRC-34 claim exits (`swapExactTokensToTokenClaim`, `removeLiquidityToClaims`, `withdrawCreditToClaim`, `depositCommitmentFor`), LP push deposits (`pair.transferAndCall`), and 4 safe `onFRC20Received` payloads (`32B`, `104B`, `105B`, `1439B` modes 4/5; Mode 3 removed) |
+| `FortSwapV2Router` | `contracts/v2/FortSwapV2Router.for` | 1 (`depositFRC20WithTagProof`) | Atomic V2 router (`constructor(factory, vault, wfort)`): `WFORT` native wrap/unwrap (`addLiquidityFORT`, `swapExactTokensForFORT`, `removeLiquidityFORT`, `withdrawCreditAsFORT`), shorter FRC-34 claim exits (`swapExactTokensToTokenClaim`, `removeLiquidityToClaims`, `withdrawCreditToClaim`, `depositCommitmentFor`), LP push deposits (`pair.transferAndCall`), `nonReentrant` guard, and 4 safe `onFRC20Received` payloads (`32B`, `104B`, `105B`, `1920B` modes 4/5; Mode 3 removed) |
 | `FortSwapV3Pool` | `contracts/v3/FortSwapV3Pool.for` | 0 | Q64.96 concentrated liquidity, 256-bit tick bitmap with `maxLiquidityPerTick` & deferred tick clearing, Q128.128 fee growth, millisecond `int128` TWAP, `collectTo`, `collectToTokenClaims`, `swapToTokenClaim` |
 | `FortSwapV3Factory` | `contracts/v3/FortSwapV3Factory.for` | 0 | Permissionless `FORTCLN1` `cloneContract` V3 pool deployer rejecting raw `tag32(0)` (fee tiers in millionths / pips: `100` = 0.01% / 1 bp, `500` = 0.05% / 5 bps, `3000` = 0.30% / 30 bps, `10000` = 1.00% / 100 bps) |
 | `FortSwapV3ShieldedPositionManager` | `contracts/v3/FortSwapV3ShieldedPositionManager.for` | 3 | Zero-`caller-tag` unified shielded V3 position mint/burn/collect across all pools with circuit-bound `liquidity`, requested amounts, slippage, and `deadlineMs` |
@@ -130,7 +130,7 @@ Verifies every `.solid` artifact is strictly `<= 65,536` bytes, integer-only, an
     - **32-byte `callbackData` (`beneficiary`)** -> atomic `FortSwapV2Router` user credit (`userCredit[beneficiary][token]`, followed by `addLiquidity` / `addLiquidityFORT` by `msg.sender == beneficiary`). *(Rejected by `ShieldedAssetVault.onFRC20Received`: legacy 32-byte unbound pool pushes are permanently disabled to prevent front-running.)*
     - **104-byte `callbackData`** -> single-tx atomic `FortSwapV2Router` direct swap OR intent-bound `ShieldedAssetVault` pool funding (`targetPool, intentHash, refundClaim, refundAfterMs` — the sole callback layout accepted by `ShieldedAssetVault.onFRC20Received`).
     - **105-byte `callbackData`** -> single-tx atomic `FortSwapV2Router` swap to B6 token claim (`mode=1`) or B3 Vault claim (`mode=2`).
-    - **1439-byte `callbackData`** -> single-tx atomic `FortSwapV2Router` token -> native FORT swap+unwrap (`mode=4` persistent excess credit or exact payout; `mode=5` ephemeral-safe Vault claim excess refund).
+    - **1920-byte `callbackData`** -> single-tx atomic `FortSwapV2Router` token -> native FORT swap+unwrap (`mode=4` persistent excess credit or exact payout; `mode=5` ephemeral-safe Vault claim excess refund) using canonical `1,813`-byte `ML-KEM-1024` sealed envelopes.
   - **For unmodified legacy `FRC-20` tokens:** Use **`FortSwapV2Router.depositFRC20WithTagProof`** (domain-separated by `this.address`, `chainId`, `genesisHash`, single-use `depositNf`, `expiryMs`) or **`ShieldedAssetVault.shieldDepositFRC20WithTagProof`** (with `expiryMs`) + intent-bound **`shieldedFundPool`**.
 - **MEV-Safe Intent-Bound Shielded Pool Funding (`SWAP-005`):** Two-transaction shielded V2 Pair, V3 Pool, and V4 Router flows fund `ShieldedAssetVault.shieldedFundPool(..., intentHash, refundClaim, refundAfterMs)` (or `depositDirectToPoolFRC34EscrowBound`), locking funds exclusively to the exact Tx 2 intent hash (`claimCommitment`, slippage bounds, pool, direction). Unrelated callers cannot front-run or sweep pre-funded balances; any mint over-funding surplus automatically refunds to `refundClaim`, and expired intents recover permissionlessly via `refundExpiredBoundFunding`.
 - **Depositor-Bound & Namespaced FRC-34 Escrow (`SWAP-009`):** `ShieldedFRC34Token.shieldedDepositToEscrow` enforces `IFRC34EscrowReceiver(targetContract).acceptsFRC34Escrow()`, namespaces deposits by `(targetContract, depositCommitment)` and claims by `(fromContract, claimCommitment)`, and binds `fromContractHash` in `shieldedClaimFromEscrow`.
@@ -142,7 +142,7 @@ Verifies every `.solid` artifact is strictly `<= 65,536` bytes, integer-only, an
   - **Trade size & direction** via public pool reserve deltas, tick updates, and event amounts.
   - **Timing & fee metadata**, plus **small anonymity sets** in thin pools.
   - **Static V3/V4 `positionCommitment` linkage** across repeated mint/burn/collect events on the same position (rotate `positionSalt` on re-entry to break cross-position linkage).
-  - **B6 (`*ToTokenClaim`) vs B3 (`*ToShieldedClaim`) linkability:** B6 exits open a token-level escrow claim directly in the swap/burn tx (linking swap to claim); privacy-conscious wallets should default to **B3 Vault notes** (`specs/VAULT-NOTES.md`, `FSV\x01` 1,236-byte encrypted slots) with split denominations and **FIP-103 relayers/paymasters**.
+  - **B6 (`*ToTokenClaim`) vs B3 (`*ToShieldedClaim`) linkability:** B6 exits open a token-level escrow claim directly in the swap/burn tx (linking swap to claim); privacy-conscious wallets should default to **B3 Vault notes** (`specs/VAULT-NOTES.md`, `FSV\x02` `1,716`-byte `ML-KEM-1024` encrypted slots) with split denominations and **FIP-103 relayers/paymasters**.
 
 ### 2. Run Standalone `forc test` Unit Suite (Zero Rust / Zero Devnet Required)
 
@@ -155,9 +155,10 @@ forc test -I contracts contracts/test/FortSwapMathTest.for
 ### 3. Run Full `FortVm` + Real Plonky3 KoalaBear ZK-STARK End-to-End Suite
 
 ```bash
-cd tests
-cargo test --release --test fortswap_e2e -- --nocapture
+cargo test --manifest-path tests/Cargo.toml --locked
 ```
+
+> **Toolchain / Lockfile Baseline (`Codex SWAP-02`):** `tests/Cargo.lock` pins the hardened `fort` (`v0.9.0` / Protocol V17) and `solid-wasm` workspace crates with `default` features (`deploy`) on Rust stable (`edition = "2021"`).
 
 The test suite executes real Plonky3 KoalaBear `Fip114L2Air` STARK proofs inside `FortVm` with **genuine per-contract scoped caller tags (`Poseidon2-16(spend_sk, contract)`)** across all 7 scenarios:
 1. Exact `TickMath` boundaries/round-trips and 512-bit `mulDiv` / `mulDivRoundingUp`
@@ -174,16 +175,16 @@ The test suite executes real Plonky3 KoalaBear `Fip114L2Air` STARK proofs inside
 
 - **Reference Implementation Notice:** Designed for engineering validation on Fortitude Maranaia Testnet (Chain `4314`) and ecosystem reference prior to independent external smart-contract and cryptographic auditing.
 - **Zero Floating-Point Opcodes:** Every fixed-point calculation (`Q64.96`, `Q112`, `Q128.128`, 512-bit `mulDiv`, Babylonian `sqrt`) uses checked/explicit-unchecked deterministic integer arithmetic passing `FortVm`'s validation gate.
-- **Cross-Contract, Cross-Chain & Cross-Genesis Replay Protection:** Every `FIP-114` Level 2 circuit binds `domainSeparator` (`Poseidon2Compress(Poseidon2Compress(Poseidon2(this.address), Poseidon2(chainId)), Poseidon2(genesisHash))` on `WFORT`, `ScopedPermitFRC20`, `FortSwapV2Router`, `ShieldedAssetVault`, `ShieldedFRC34Token`, and `TestShieldedFRC34Token`), unique nullifiers, and `auxHash == crypto.poseidon2(encryptedNotes)`.
+- **Cross-Contract, Cross-Chain & Cross-Genesis Replay Protection:** Every `FIP-114` Level 2 circuit binds `domainSeparator` (`Poseidon2Compress(Poseidon2Compress(Poseidon2(this.address), Poseidon2(chainId)), Poseidon2(genesisHash))` across `WFORT`, `ScopedPermitFRC20`, `FortSwapV2Router`, `FortSwapV2Factory`/`FortSwapV2Pair`, `FortSwapV3ShieldedPositionManager`, `FortSwapV4Router`, `ShieldedAssetVault`, `ShieldedFRC34Token`, and `TestShieldedFRC34Token`), unique nullifiers, and `auxHash == crypto.poseidon2(encryptedNotes)`.
 - **Slippage-Immune Zero-Dust Swaps:** `swapToShieldedClaim` / `takeToShieldedClaim` emit exact realized `amountOut` into 1-to-1 unique `claimCommitment`s redeemed via `shieldedClaimToNote` so concurrent pool movement inside `minAmountOut` never invalidates a user's STARK proof.
 
 ---
 
-## Maranaia Testnet (Chain `4314`) Deployment
+## Historical Maranaia Testnet (`Chain 4314`) Deployment — Archived (`v0.8.7`)
 
-See [`deployments/maranaia-4314.json`](deployments/maranaia-4314.json) for full code hashes, deploy/init transactions, `genesis_hash` (`0x79c5bed52116e8416992857aa4c56ef8a3523dabb480bcf6d9274554b0cf51cd`), and reference token metadata.
+> **WARNING (`Codex SWAP-01`, `status: "historical-archived"`):** [`deployments/maranaia-4314.json`](deployments/maranaia-4314.json) records an **archived `v0.8.7` deployment on retired genesis `0x79c5bed52116e8416992857aa4c56ef8a3523dabb480bcf6d9274554b0cf51cd`**. Do **NOT** consume these contract addresses on the current Maranaia Testnet (`genesis_hash = 0xd3ea96d20030ba39d0af8a32b6e37ed7feca0c63b565992120583c6669002aad`) or Mainnet (`Chain 4134`).
 
-### Live Maranaia Testnet Deployments (`Chain 4314`, `v0.8.7` — 15 Contracts)
+### Archived Maranaia Testnet Deployments (`Chain 4314`, `v0.8.7`, Retired Genesis `79c5bed5...`)
 
 | Contract | Address | Size | L2 Circuits | Fortscan |
 |---|---|---:|---:|---|

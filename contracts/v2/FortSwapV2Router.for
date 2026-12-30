@@ -24,7 +24,7 @@ import "../interfaces/IFortSwapV2.for";
 ///         - `105 B` : `abi.encode(uint8 mode, tag32 tokenOut, bytes32 claim, uint256 minOut, uint64 deadlineMs)`
 ///                     — `mode == 1`: atomic swap to token-level FRC-34 claim (`swapToTokenClaim`, B6)
 ///                     — `mode == 2`: atomic swap to Vault shielded claim (`swapToShieldedClaim`, B3)
-///         - `1439 B`: `abi.encode(uint8 mode, bytes32 benefOrExcessClaim, uint256 minOutFORT, uint256 payoutFORT, uint64 deadlineMs, bytes sealedEnvelope)`
+///         - `1920 B`: `abi.encode(uint8 mode, bytes32 benefOrExcessClaim, uint256 minOutFORT, uint256 payoutFORT, uint64 deadlineMs, bytes sealedEnvelope)`
 ///                     — `mode == 4`: atomic swap `token -> WFORT` + unwrap exact `payoutFORT` into a sealed native
 ///                       FORT note; credits excess `(amountOut - payoutFORT)` to `userCredit[persistentBeneficiary][wfort]`
 ///                       (pass `bytes32(0)` to enforce exact `amountOut == payoutFORT` with zero excess!).
@@ -38,6 +38,7 @@ contract FortSwapV2Router is IFRC20Receiver, IFRC165 {
     tag32 public vault;
     tag32 public wfort;
     bytes32 public domainSeparator;
+    uint8 private _unlocked;
 
     /// Backed per-user router balances (strictly <= `IFortSwapVault(vault).poolBalance(this.address, asset)`).
     mapping(tag32 => mapping(tag32 => uint128)) public userCredit;
@@ -58,6 +59,7 @@ contract FortSwapV2Router is IFRC20Receiver, IFRC165 {
         factory = _factory;
         vault = _vault;
         wfort = _wfort;
+        _unlocked = 1;
         uint64 cid = IFortSwapV2Factory(_factory).chainId();
         bytes32 ghash = IFRC2634ScopedPermit(_wfort).genesisHash();
         require(cid > 0 && ghash != bytes32(0), "V2Router: bad chain/genesis");
@@ -66,6 +68,21 @@ contract FortSwapV2Router is IFRC20Receiver, IFRC165 {
             crypto.poseidon2(cid)
         );
         domainSeparator = crypto.poseidon2Compress(baseDom, crypto.poseidon2(ghash));
+    }
+
+    function _enter() internal {
+        require(_unlocked == 1, "V2Router: reentrant");
+        _unlocked = 0;
+    }
+
+    function _exit() internal {
+        _unlocked = 1;
+    }
+
+    modifier nonReentrant() {
+        _enter();
+        _;
+        _exit();
     }
 
     function _mulDivU128Denom(uint256 a, uint256 b, uint256 d) internal pure returns (uint256) {
@@ -291,8 +308,8 @@ contract FortSwapV2Router is IFRC20Receiver, IFRC165 {
     /// @notice Atomic receiver hook for `IFRC20Push.transferAndCall`, `IWFORT.depositAndCall`,
     ///         `IFRC2634ScopedPermit.consumeScopedPermitAndCall`, and `FortSwapV2Pair.transferAndCall`.
     ///         Supports 32 B credit (token or LP), 104 B direct swap, 105 B claim swap (modes 1/2),
-    ///         and 1439 B token->FORT swap+unwrap (modes 4/5). Mode 3 (201 B) is permanently removed.
-    function onFRC20Received(tag32 from, uint256 amount, bytes memory data) external returns (bytes4) {
+    ///         and 1920 B token->FORT swap+unwrap (modes 4/5). Mode 3 (201 B) is permanently removed.
+    function onFRC20Received(tag32 from, uint256 amount, bytes memory data) external nonReentrant returns (bytes4) {
         require(from != tag32(0), "V2Router: zero sender");
         require(amount > 0 && amount <= uint256(type(uint128).max), "V2Router: invalid amount");
         tag32 token = msg.sender;
@@ -355,7 +372,7 @@ contract FortSwapV2Router is IFRC20Receiver, IFRC165 {
             return FRC20_RECEIVER_OK;
         }
 
-        if (data.length == 1439 && (uint8(data[0]) == 4 || uint8(data[0]) == 5)) {
+        if (data.length == 1920 && (uint8(data[0]) == 4 || uint8(data[0]) == 5)) {
             (
                 uint8 fMode,
                 bytes32 fBenefOrClaim,
@@ -381,10 +398,10 @@ contract FortSwapV2Router is IFRC20Receiver, IFRC165 {
     ///         single-use ZK-proven deposit of ANY unmodified FRC-20 token across distinct per-contract scoped tags.
     function depositFRC20WithTagProof(
         private bytes32 spendSk,
+        private bytes32 tagSalt,
         tag32 asset,
         bytes32 assetHash,
         bytes32 tokenOwnerTag,
-        bytes32 zeroSalt,
         bytes32 domainSep,
         bytes32 routerHash,
         bytes32 beneficiaryHash,
@@ -395,7 +412,7 @@ contract FortSwapV2Router is IFRC20Receiver, IFRC165 {
         bytes memory zkProof
     ) external shielded returns (bool) {
         circuit {
-            bytes32 tagCtx = poseidon2(0x46540106, assetHash, zeroSalt);
+            bytes32 tagCtx = poseidon2(0x46540106, assetHash, tagSalt);
             require(poseidon2(0x46540107, spendSk, tagCtx) == tokenOwnerTag);
             require(poseidon2(0x46545201, domainSep, spendSk, depositNonce) == depositNf);
             bind(asset);
@@ -405,11 +422,11 @@ contract FortSwapV2Router is IFRC20Receiver, IFRC165 {
             bind(amount);
         }
 
+        _enter();
         require(domainSeparator != bytes32(0) && domainSep == domainSeparator, "V2Router: domain mismatch");
         require(block.timestamp <= expiryMs, "V2Router: EXPIRED");
         require(asset != tag32(0), "V2Router: zero asset");
         require(assetHash == crypto.poseidon2(asset), "V2Router: assetHash mismatch");
-        require(zeroSalt == bytes32(0), "V2Router: non-zero salt");
         require(routerHash == crypto.poseidon2(this.address), "V2Router: routerHash mismatch");
         require(beneficiaryHash == crypto.poseidon2(msg.sender), "V2Router: beneficiary mismatch");
         require(depositNonce != bytes32(0) && depositNf != bytes32(0), "V2Router: zero nonce");
@@ -425,11 +442,12 @@ contract FortSwapV2Router is IFRC20Receiver, IFRC165 {
         _depositRouterFrc20ToVault(asset, amount);
         userCredit[msg.sender][asset] += amount;
         emit CreditDeposited(msg.sender, asset, amount);
+        _exit();
         return true;
     }
 
     /// @notice Beneficiary-bound FRC-34Escrow credit into `userCredit[msg.sender][asset]`.
-    function depositFRC34Escrow(tag32 asset, uint128 amount, bytes32 depositNonce) external returns (bool) {
+    function depositFRC34Escrow(tag32 asset, uint128 amount, bytes32 depositNonce) external nonReentrant returns (bool) {
         require(asset != tag32(0) && amount > 0 && depositNonce != bytes32(0), "V2Router: invalid escrow deposit");
         bytes32 userBoundNonce = crypto.poseidon2Compress(crypto.poseidon2(msg.sender), depositNonce);
         require(
@@ -442,7 +460,7 @@ contract FortSwapV2Router is IFRC20Receiver, IFRC165 {
     }
 
     /// @notice Withdraws unused router credit directly to `recipient` (FRC-20 tag or opted-in FRC-34Escrow contract).
-    function withdrawCredit(tag32 asset, uint128 amount, tag32 recipient) external returns (bool) {
+    function withdrawCredit(tag32 asset, uint128 amount, tag32 recipient) external nonReentrant returns (bool) {
         require(amount > 0 && recipient != tag32(0), "V2Router: invalid withdraw");
         require(userCredit[msg.sender][asset] >= amount, "V2Router: insufficient credit");
         userCredit[msg.sender][asset] -= amount;
@@ -453,7 +471,7 @@ contract FortSwapV2Router is IFRC20Receiver, IFRC165 {
 
     /// @notice Shorter FRC-34 exit: withdraws unused router credit into a token-level FRC-34 escrow claim
     ///         (or direct FRC-20 transfer to `tag32(claimCommitment)` for FRC-20 assets).
-    function withdrawCreditToClaim(tag32 asset, uint128 amount, bytes32 claimCommitment) external returns (bool) {
+    function withdrawCreditToClaim(tag32 asset, uint128 amount, bytes32 claimCommitment) external nonReentrant returns (bool) {
         require(amount > 0 && claimCommitment != bytes32(0), "V2Router: invalid claim withdraw");
         require(userCredit[msg.sender][asset] >= amount, "V2Router: insufficient credit");
         userCredit[msg.sender][asset] -= amount;
@@ -463,7 +481,7 @@ contract FortSwapV2Router is IFRC20Receiver, IFRC165 {
     }
 
     /// @notice Unwraps unused `WFORT` router credit directly into a sealed native FORT note.
-    function withdrawCreditAsFORT(uint128 amount, bytes memory sealedEnvelope) external returns (bool) {
+    function withdrawCreditAsFORT(uint128 amount, bytes memory sealedEnvelope) external nonReentrant returns (bool) {
         require(amount > 0, "V2Router: zero withdraw");
         require(userCredit[msg.sender][wfort] >= amount, "V2Router: insufficient WFORT credit");
         userCredit[msg.sender][wfort] -= amount;
@@ -485,7 +503,7 @@ contract FortSwapV2Router is IFRC20Receiver, IFRC165 {
         uint256 amountBMin,
         tag32 to,
         uint64 deadlineMs
-    ) external returns (uint256 amountA, uint256 amountB, uint256 liquidity) {
+    ) external nonReentrant returns (uint256 amountA, uint256 amountB, uint256 liquidity) {
         return _addLiquidityFor(msg.sender, tokenA, tokenB, amountADesired, amountBDesired, amountAMin, amountBMin, to, deadlineMs);
     }
 
@@ -499,19 +517,16 @@ contract FortSwapV2Router is IFRC20Receiver, IFRC165 {
         uint256 minFORT,
         uint256 minToken,
         uint64 deadlineMs
-    ) external returns (uint256 a, uint256 b, uint256 lp) {
+    ) external nonReentrant returns (uint256 a, uint256 b, uint256 lp) {
         require(token != tag32(0) && token != wfort, "V2Router: invalid FORT pair token");
         return _addLiquidityFor(msg.sender, wfort, token, amountFORT, amountToken, minFORT, minToken, this.address, deadlineMs);
     }
 
     function _pullLpToPair(tag32 pair, uint256 liquidity) internal {
-        if (userLpCredit[msg.sender][pair] >= liquidity) {
-            userLpCredit[msg.sender][pair] -= liquidity;
-            require(IFRC20(pair).transfer(pair, liquidity), "V2Router: LP transfer failed");
-            trackedRouterFrc20[pair] = IFRC20(pair).balanceOf(this.address);
-        } else {
-            require(IFRC20(pair).transferFrom(msg.sender, pair, liquidity), "V2Router: push LP via pair.transferAndCall");
-        }
+        require(userLpCredit[msg.sender][pair] >= liquidity, "V2Router: push LP via pair.transferAndCall");
+        userLpCredit[msg.sender][pair] -= liquidity;
+        require(IFRC20(pair).transfer(pair, liquidity), "V2Router: LP transfer failed");
+        trackedRouterFrc20[pair] = IFRC20(pair).balanceOf(this.address);
     }
 
     /// @notice Atomic liquidity removal sending tokenA to `toA` and tokenB to `toB` (FRC-20 / WFORT).
@@ -524,7 +539,7 @@ contract FortSwapV2Router is IFRC20Receiver, IFRC165 {
         tag32 toA,
         tag32 toB,
         uint64 deadlineMs
-    ) external returns (uint256 amountA, uint256 amountB) {
+    ) external nonReentrant returns (uint256 amountA, uint256 amountB) {
         return _removeLiqCore(tokenA, tokenB, liquidity, amountAMin, amountBMin, bytes32(toA), bytes32(toB), false, deadlineMs);
     }
 
@@ -539,7 +554,7 @@ contract FortSwapV2Router is IFRC20Receiver, IFRC165 {
         bytes32 toOrClaimA,
         bytes32 toOrClaimB,
         uint64 deadlineMs
-    ) external returns (uint256 amountA, uint256 amountB) {
+    ) external nonReentrant returns (uint256 amountA, uint256 amountB) {
         return _removeLiqCore(a, b, lp, minA, minB, toOrClaimA, toOrClaimB, true, deadlineMs);
     }
 
@@ -555,7 +570,7 @@ contract FortSwapV2Router is IFRC20Receiver, IFRC165 {
         uint256 payoutFORT,
         bytes memory sealedEnvelope,
         uint64 deadlineMs
-    ) external returns (uint256 amountToken, uint256 amountFORT) {
+    ) external nonReentrant returns (uint256 amountToken, uint256 amountFORT) {
         require(token != tag32(0) && token != wfort, "V2Router: invalid FORT pair token");
         (amountToken, amountFORT) = _removeLiqCore(
             token, wfort, lp, minToken, minFORT, bytes32(toToken), bytes32(this.address), true, deadlineMs
@@ -586,7 +601,7 @@ contract FortSwapV2Router is IFRC20Receiver, IFRC165 {
         tag32 tokenOut,
         tag32 to,
         uint64 deadlineMs
-    ) external returns (uint256 amountOut) {
+    ) external nonReentrant returns (uint256 amountOut) {
         require(to != tag32(0), "V2Router: zero to");
         (tag32 pair, tag32 t0, uint256 outAmt) = _debitAndFundSwap(amountIn, amountOutMin, tokenIn, tokenOut, deadlineMs);
         amountOut = outAmt;
@@ -604,7 +619,7 @@ contract FortSwapV2Router is IFRC20Receiver, IFRC165 {
         uint256 payoutFORT,
         bytes memory sealedEnvelope,
         uint64 deadlineMs
-    ) external returns (uint256 amountOut) {
+    ) external nonReentrant returns (uint256 amountOut) {
         require(tokenIn != tag32(0) && tokenIn != wfort, "V2Router: invalid tokenIn");
         (tag32 pair, tag32 t0, uint256 outAmt) = _debitAndFundSwap(amountIn, minOutFORT, tokenIn, wfort, deadlineMs);
         amountOut = outAmt;
@@ -621,7 +636,7 @@ contract FortSwapV2Router is IFRC20Receiver, IFRC165 {
         tag32 tokenOut,
         bytes32 claimCommitment,
         uint64 deadlineMs
-    ) external returns (uint256 amountOut) {
+    ) external nonReentrant returns (uint256 amountOut) {
         require(claimCommitment != bytes32(0), "V2Router: zero claim");
         (tag32 pair, tag32 t0, uint256 outAmt) = _debitAndFundSwap(amountIn, amountOutMin, tokenIn, tokenOut, deadlineMs);
         amountOut = outAmt;
@@ -640,7 +655,7 @@ contract FortSwapV2Router is IFRC20Receiver, IFRC165 {
         tag32 tokenOut,
         bytes32 claim,
         uint64 deadlineMs
-    ) external returns (uint256 amountOut) {
+    ) external nonReentrant returns (uint256 amountOut) {
         require(claim != bytes32(0), "V2Router: zero claim");
         (tag32 pair, tag32 t0, uint256 outAmt) = _debitAndFundSwap(amountIn, minOut, tokenIn, tokenOut, deadlineMs);
         amountOut = outAmt;

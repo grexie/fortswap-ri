@@ -14,21 +14,24 @@ contract FortSwapV2Factory is IFortSwapV2Factory, IFRC165 {
     tag32 public vault;
     tag32 public pairImplementation;
     uint64 public chainId;
+    bytes32 public genesisHash;
 
     mapping(tag32 => mapping(tag32 => tag32)) public getPair;
     tag32[] public allPairs;
 
     event PairCreated(tag32 indexed token0, tag32 indexed token1, tag32 pair, uint64 pairCount);
 
-    constructor(tag32 _feeToSetter, tag32 _vault, tag32 _pairImplementation, uint64 _chainId) {
+    constructor(tag32 _feeToSetter, tag32 _vault, tag32 _pairImplementation, uint64 _chainId, bytes32 _genesisHash) {
         require(_feeToSetter != tag32(0), "V2F: zero setter");
         require(_vault != tag32(0), "V2F: zero vault");
         require(_pairImplementation != tag32(0), "V2F: zero impl");
         require(_chainId > 0, "V2F: zero chainId");
+        require(_genesisHash != bytes32(0), "V2F: zero genesisHash");
         feeToSetter = _feeToSetter;
         vault = _vault;
         pairImplementation = _pairImplementation;
         chainId = _chainId;
+        genesisHash = _genesisHash;
     }
 
     function allPairsLength() external view returns (uint64) {
@@ -50,7 +53,7 @@ contract FortSwapV2Factory is IFortSwapV2Factory, IFRC165 {
         require(getPair[t0][t1] == tag32(0), "V2F: PAIR_EXISTS");
 
         bytes32 salt = sha3(abi.encode(t0, t1));
-        bytes memory initPayload = bytes.concat(hex"00000000", abi.encode(vault, t0, t1, chainId));
+        bytes memory initPayload = bytes.concat(hex"00000000", abi.encode(vault, t0, t1, chainId, genesisHash));
         pair = cloneContract(pairImplementation, salt, initPayload);
 
         getPair[t0][t1] = pair;

@@ -178,11 +178,11 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
     function _addDeltaSigned(uint128 x, int128 y, bool negate) internal pure returns (uint128) {
         int256 dy = negate ? -int256(y) : int256(y);
         if (dy < 0) {
-            uint128 sub = uint128(uint256(-dy));
+            uint128 sub = _toUint128(uint256(-dy));
             require(x >= sub, "V4: liq underflow");
             return x - sub;
         }
-        return x + uint128(uint256(dy));
+        return x + _toUint128(uint256(dy));
     }
 
     function _maxLiqPerTick(int32 spacing) internal pure returns (uint128) {
@@ -195,6 +195,11 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
     function _toInt256(uint256 x) internal pure returns (int256) {
         require(x <= uint256(type(int256).max), "V4: i256 overflow");
         return int256(x);
+    }
+
+    function _toUint128(uint256 x) internal pure returns (uint128) {
+        require(x <= uint256(type(uint128).max), "V4: u128 overflow");
+        return uint128(x);
     }
 
     /// @notice Initializes a new pool inside the singleton PoolManager and invokes before/afterInitialize hooks.
@@ -411,7 +416,7 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
         uint256 sqrtLo = IFortSwapMathEngine(mathEngine).getSqrtRatioAtTick(tickLower);
         uint256 sqrtHi = IFortSwapMathEngine(mathEngine).getSqrtRatioAtTick(tickUpper);
         bool adding = liquidityDelta > 0;
-        uint128 absLiq = adding ? uint128(uint256(int256(liquidityDelta))) : uint128(uint256(-int256(liquidityDelta)));
+        uint128 absLiq = adding ? _toUint128(uint256(int256(liquidityDelta))) : _toUint128(uint256(-int256(liquidityDelta)));
         uint256 a0 = 0;
         uint256 a1 = 0;
         if (curTick < tickLower) {
@@ -717,6 +722,7 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
 
     /// @notice Snapshots PoolManager's current `ShieldedAssetVault` balance for `currency` prior to transfer + `settle`.
     function sync(tag32 currency) external onlyWhenUnlocked {
+        require(msg.sender == activeLocker, "V4: NotLocker");
         syncedCurrency = currency;
         syncedBalance = IFortSwapVault(vault).poolBalance(this.address, currency);
         hasSynced = 1;
@@ -724,6 +730,7 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
 
     /// @notice Credits the caller's flash-accounting delta by the exact Vault credit received since `sync(currency)`.
     function settle(tag32 currency) external onlyWhenUnlocked returns (uint256 paid) {
+        require(msg.sender == activeLocker, "V4: NotLocker");
         require(hasSynced == 1 && syncedCurrency == currency, "V4: CurrencyNotSynced");
         uint128 curBal = IFortSwapVault(vault).poolBalance(this.address, currency);
         uint128 prevBal = syncedBalance;
@@ -739,16 +746,18 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
     ///         (for FRC-20/WFORT or opted-in FRC-34Escrow contracts; FRC-34 user exits use `takeToTokenClaim` / `takeToShieldedClaim`).
     function take(tag32 currency, tag32 to, uint256 amount) external onlyWhenUnlocked {
         require(amount > 0, "V4: zero take");
+        uint128 amt128 = _toUint128(amount);
         _accountDelta(msg.sender, currency, -_toInt256(amount));
-        require(IFortSwapVault(vault).poolDisburseDirect(currency, to, uint128(amount)), "V4: take failed");
+        require(IFortSwapVault(vault).poolDisburseDirect(currency, to, amt128), "V4: take failed");
     }
 
     /// @notice Debits the caller's positive flash-accounting delta and emits a 1-to-1 unlinkable shielded claim!
     function takeToShieldedClaim(tag32 currency, bytes32 claimCommitment, uint256 amount) external onlyWhenUnlocked {
         require(amount > 0, "V4: zero take");
         require(claimCommitment != bytes32(0), "V4: zero claim");
+        uint128 amt128 = _toUint128(amount);
         _accountDelta(msg.sender, currency, -_toInt256(amount));
-        require(IFortSwapVault(vault).poolEmitShieldedClaim(currency, claimCommitment, uint128(amount)), "V4: takeClaim failed");
+        require(IFortSwapVault(vault).poolEmitShieldedClaim(currency, claimCommitment, amt128), "V4: takeClaim failed");
     }
 
     /// @notice Debits the caller's positive flash-accounting delta and disburses via `poolDisburseToClaim`
@@ -756,8 +765,9 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
     function takeToTokenClaim(tag32 currency, bytes32 toOrClaim, uint256 amount) external onlyWhenUnlocked {
         require(amount > 0, "V4: zero take");
         require(toOrClaim != bytes32(0), "V4: zero claim");
+        uint128 amt128 = _toUint128(amount);
         _accountDelta(msg.sender, currency, -_toInt256(amount));
-        require(IFortSwapVault(vault).poolDisburseToClaim(currency, toOrClaim, uint128(amount)), "V4: takeTClaim failed");
+        require(IFortSwapVault(vault).poolDisburseToClaim(currency, toOrClaim, amt128), "V4: takeTClaim failed");
     }
 
     /// @notice Mints ERC-6909 internal singleton claims instead of withdrawing tokens from PoolManager.

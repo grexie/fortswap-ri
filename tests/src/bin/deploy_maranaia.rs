@@ -720,6 +720,7 @@ fn main() {
     init_v2f.extend_from_slice(vault_addr.as_bytes());
     init_v2f.extend_from_slice(v2_pair_impl.as_bytes());
     init_v2f.extend_from_slice(&CHAIN_ID.to_le_bytes());
+    init_v2f.extend_from_slice(&d.genesis);
     let (v2_factory_addr, rec) = d.deploy_contract(
         "FortSwapV2Factory",
         "contracts/v2/FortSwapV2Factory.for",
@@ -777,7 +778,8 @@ fn main() {
     contracts.insert("FortSwapV3Factory".into(), rec);
 
     // 10. FortSwapV3ShieldedPositionManager
-    let init_v3pm = CHAIN_ID.to_le_bytes().to_vec();
+    let mut init_v3pm = CHAIN_ID.to_le_bytes().to_vec();
+    init_v3pm.extend_from_slice(&d.genesis);
     let (_v3_pm_addr, rec) = d.deploy_contract(
         "FortSwapV3ShieldedPositionManager",
         "contracts/v3/FortSwapV3ShieldedPositionManager.for",
@@ -814,6 +816,7 @@ fn main() {
     init_router.extend_from_slice(v4_pm_addr.as_bytes());
     init_router.extend_from_slice(vault_addr.as_bytes());
     init_router.extend_from_slice(&CHAIN_ID.to_le_bytes());
+    init_router.extend_from_slice(&d.genesis);
     let (_v4_router_addr, rec) = d.deploy_contract(
         "FortSwapV4Router",
         "contracts/v4/FortSwapV4Router.for",

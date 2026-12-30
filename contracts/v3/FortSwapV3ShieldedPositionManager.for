@@ -14,6 +14,7 @@ import "../interfaces/IFortSwapV3.for";
 ///           `actionNf = Poseidon2(0x46545302, domainSep, spendSk, positionCommitment, actionNonce)`.
 ///         - Never imports `solid:chain-ctx/context::caller-tag` — ZERO LP wallet addresses ever appear on-chain!
 contract FortSwapV3ShieldedPositionManager is IFRC165 {
+    bytes32 public genesisHash;
     bytes32 public domainSeparator;
     mapping(bytes32 => bool) public isActionNullified;
 
@@ -21,12 +22,15 @@ contract FortSwapV3ShieldedPositionManager is IFRC165 {
     event ShieldedV3Burn(tag32 indexed pool, bytes32 indexed positionCommitment, bytes32 indexed actionNf, int32 tickLower, int32 tickUpper, uint128 liquidity, uint256 amount0, uint256 amount1);
     event ShieldedV3Collect(tag32 indexed pool, bytes32 indexed positionCommitment, bytes32 indexed actionNf, bytes32 claimCommitment0, bytes32 claimCommitment1, uint128 amount0, uint128 amount1);
 
-    constructor(uint64 _chainId) {
+    constructor(uint64 _chainId, bytes32 _genesisHash) {
         require(_chainId > 0, "V3PM: zero chainId");
-        domainSeparator = crypto.poseidon2Compress(
+        require(_genesisHash != bytes32(0), "V3PM: zero genesisHash");
+        genesisHash = _genesisHash;
+        bytes32 baseDom = crypto.poseidon2Compress(
             crypto.poseidon2(this.address),
             crypto.poseidon2(_chainId)
         );
+        domainSeparator = crypto.poseidon2Compress(baseDom, crypto.poseidon2(_genesisHash));
     }
 
     function shieldedMint(
@@ -57,7 +61,7 @@ contract FortSwapV3ShieldedPositionManager is IFRC165 {
         require(!isActionNullified[actionNf], "V3PM: nf used");
         isActionNullified[actionNf] = true;
 
-        (amount0, amount1) = IFortSwapV3Pool(pool).mint(positionCommitment, tickLower, tickUpper, liquidity);
+        (amount0, amount1) = IFortSwapV3Pool(pool).mint(positionCommitment, tickLower, tickUpper, liquidity, deadlineMs);
         emit ShieldedV3Mint(pool, positionCommitment, actionNf, tickLower, tickUpper, liquidity, amount0, amount1);
     }
 
@@ -93,7 +97,7 @@ contract FortSwapV3ShieldedPositionManager is IFRC165 {
         require(!isActionNullified[actionNf], "V3PM: nf used");
         isActionNullified[actionNf] = true;
 
-        (amount0, amount1) = IFortSwapV3Pool(pool).burn(positionCommitment, tickLower, tickUpper, liquidity);
+        (amount0, amount1) = IFortSwapV3Pool(pool).burn(positionCommitment, tickLower, tickUpper, liquidity, deadlineMs);
         require(amount0 >= uint256(amount0Min) && amount1 >= uint256(amount1Min), "V3PM: slippage");
         emit ShieldedV3Burn(pool, positionCommitment, actionNf, tickLower, tickUpper, liquidity, amount0, amount1);
     }
@@ -139,7 +143,8 @@ contract FortSwapV3ShieldedPositionManager is IFRC165 {
             amount0Requested,
             amount1Requested,
             claimCommitment0,
-            claimCommitment1
+            claimCommitment1,
+            deadlineMs
         );
         emit ShieldedV3Collect(pool, positionCommitment, actionNf, claimCommitment0, claimCommitment1, amount0, amount1);
     }

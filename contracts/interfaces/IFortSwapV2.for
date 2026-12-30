@@ -41,6 +41,7 @@ interface IFortSwapV2Factory {
     function vault() external view returns (tag32);
     function pairImplementation() external view returns (tag32);
     function chainId() external view returns (uint64);
+    function genesisHash() external view returns (bytes32);
     function getPair(tag32 tokenA, tag32 tokenB) external view returns (tag32);
     function allPairsLength() external view returns (uint64);
     function createPair(tag32 tokenA, tag32 tokenB) external returns (tag32 pair);

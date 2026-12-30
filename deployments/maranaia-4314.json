@@ -1,4 +1,6 @@
 {
+  "status": "historical-archived",
+  "notice": "HISTORICAL ARCHIVED MANIFEST (v0.8.7 on retired genesis 0x79c5bed52116e8416992857aa4c56ef8a3523dabb480bcf6d9274554b0cf51cd). Do NOT consume these addresses on current Maranaia Testnet (genesis 0xd3ea96d20030ba39d0af8a32b6e37ed7feca0c63b565992120583c6669002aad) or Mainnet 4134.",
   "chain_id": 4314,
   "contract_count": 15,
   "contracts": {
