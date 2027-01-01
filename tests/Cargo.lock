@@ -868,7 +868,7 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "forc"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "anyhow",
  "bytes",
@@ -904,7 +904,7 @@ dependencies = [
 
 [[package]]
 name = "fort-crypto"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "anyhow",
  "base64",
@@ -926,7 +926,7 @@ dependencies = [
 
 [[package]]
 name = "fort-node"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "anyhow",
  "bytes",
@@ -960,7 +960,7 @@ dependencies = [
 
 [[package]]
 name = "fort-state"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "anyhow",
  "fort-crypto",
@@ -976,7 +976,7 @@ dependencies = [
 
 [[package]]
 name = "fort-vm"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "anyhow",
  "fort-crypto",
@@ -993,7 +993,7 @@ dependencies = [
 
 [[package]]
 name = "fort-zk"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "anyhow",
  "hex",
@@ -2042,7 +2042,7 @@ dependencies = [
 [[package]]
 name = "p3-circuit"
 version = "0.1.0"
-source = "git+https://github.com/grexie/Plonky3-recursion.git?rev=a16574e9df6f1e0e5aee8eaa322343016a50d8b7#a16574e9df6f1e0e5aee8eaa322343016a50d8b7"
+source = "git+https://github.com/grexie/Plonky3-recursion.git?rev=7011097ca120f730aebb9ce04b5347cd0a853a29#7011097ca120f730aebb9ce04b5347cd0a853a29"
 dependencies = [
  "hashbrown 0.17.2",
  "itertools 0.15.0",
@@ -2073,7 +2073,7 @@ dependencies = [
 [[package]]
 name = "p3-circuit-prover"
 version = "0.1.0"
-source = "git+https://github.com/grexie/Plonky3-recursion.git?rev=a16574e9df6f1e0e5aee8eaa322343016a50d8b7#a16574e9df6f1e0e5aee8eaa322343016a50d8b7"
+source = "git+https://github.com/grexie/Plonky3-recursion.git?rev=7011097ca120f730aebb9ce04b5347cd0a853a29#7011097ca120f730aebb9ce04b5347cd0a853a29"
 dependencies = [
  "hashbrown 0.17.2",
  "p3-air",
@@ -2389,7 +2389,7 @@ dependencies = [
 [[package]]
 name = "p3-poseidon-circuit-cols"
 version = "0.1.0"
-source = "git+https://github.com/grexie/Plonky3-recursion.git?rev=a16574e9df6f1e0e5aee8eaa322343016a50d8b7#a16574e9df6f1e0e5aee8eaa322343016a50d8b7"
+source = "git+https://github.com/grexie/Plonky3-recursion.git?rev=7011097ca120f730aebb9ce04b5347cd0a853a29#7011097ca120f730aebb9ce04b5347cd0a853a29"
 
 [[package]]
 name = "p3-poseidon1"
@@ -2422,7 +2422,7 @@ dependencies = [
 [[package]]
 name = "p3-poseidon1-circuit-air"
 version = "0.1.0"
-source = "git+https://github.com/grexie/Plonky3-recursion.git?rev=a16574e9df6f1e0e5aee8eaa322343016a50d8b7#a16574e9df6f1e0e5aee8eaa322343016a50d8b7"
+source = "git+https://github.com/grexie/Plonky3-recursion.git?rev=7011097ca120f730aebb9ce04b5347cd0a853a29#7011097ca120f730aebb9ce04b5347cd0a853a29"
 dependencies = [
  "p3-air",
  "p3-baby-bear",
@@ -2474,7 +2474,7 @@ dependencies = [
 [[package]]
 name = "p3-poseidon2-circuit-air"
 version = "0.1.0"
-source = "git+https://github.com/grexie/Plonky3-recursion.git?rev=a16574e9df6f1e0e5aee8eaa322343016a50d8b7#a16574e9df6f1e0e5aee8eaa322343016a50d8b7"
+source = "git+https://github.com/grexie/Plonky3-recursion.git?rev=7011097ca120f730aebb9ce04b5347cd0a853a29#7011097ca120f730aebb9ce04b5347cd0a853a29"
 dependencies = [
  "p3-air",
  "p3-baby-bear",
@@ -2497,7 +2497,7 @@ dependencies = [
 [[package]]
 name = "p3-recursion"
 version = "0.1.0"
-source = "git+https://github.com/grexie/Plonky3-recursion.git?rev=a16574e9df6f1e0e5aee8eaa322343016a50d8b7#a16574e9df6f1e0e5aee8eaa322343016a50d8b7"
+source = "git+https://github.com/grexie/Plonky3-recursion.git?rev=7011097ca120f730aebb9ce04b5347cd0a853a29#7011097ca120f730aebb9ce04b5347cd0a853a29"
 dependencies = [
  "blake3",
  "hashbrown 0.17.2",
@@ -3291,7 +3291,7 @@ dependencies = [
 [[package]]
 name = "solid-core"
 version = "0.1.0"
-source = "git+https://github.com/grexie/solid.git?rev=bd66a9e81345536fa7db5b7be795bdf5c35ce6f4#bd66a9e81345536fa7db5b7be795bdf5c35ce6f4"
+source = "git+https://github.com/grexie/solid.git?rev=940b6d34527acfe08df7a54271620bee0c251a65#940b6d34527acfe08df7a54271620bee0c251a65"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3321,7 +3321,7 @@ dependencies = [
 [[package]]
 name = "solid-pkg"
 version = "0.1.0"
-source = "git+https://github.com/grexie/solid.git?rev=bd66a9e81345536fa7db5b7be795bdf5c35ce6f4#bd66a9e81345536fa7db5b7be795bdf5c35ce6f4"
+source = "git+https://github.com/grexie/solid.git?rev=940b6d34527acfe08df7a54271620bee0c251a65#940b6d34527acfe08df7a54271620bee0c251a65"
 dependencies = [
  "anyhow",
  "base64",
