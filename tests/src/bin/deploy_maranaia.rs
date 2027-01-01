@@ -28,9 +28,9 @@ use std::path::PathBuf;
 use std::process::Command;
 
 const CHAIN_ID: u64 = 4314;
-/// Canonical v0.9.4 Maranaia Testnet (Chain 4314) genesis hash.
-const MARANAIA_V094_GENESIS_HASH_HEX: &str =
-    "9052935d74fd616017059ba7fc7b0806faef44e462da5f7f3a28db51668460ec";
+/// Canonical v0.9.5 Maranaia Testnet (Chain 4314, Protocol V18) genesis hash.
+const MARANAIA_V095_GENESIS_HASH_HEX: &str =
+    "c75bd28546165c461e1d2d49f44cfd314a4e84cbd72f27852d20c3012bd5f5c7";
 const DEFAULT_RPC: &str = "https://rpc.testnet-maranaia.fortitude.grexie.com";
 const LIVE_TFRC20_ADDR: &str = "fort1t3quaxxvfrmlk9rtvftddn7wv7khzfsdntv76tq7wnvpz77vhdpq2cy7kj";
 const LIVE_SPRV_ADDR: &str = "fort10dsd0e8dcrxlhzct95d588gruu3nusvjz0dkdlame4mkteyqm00stc3jd0";
@@ -57,7 +57,7 @@ fn compile_contract(rel_path: &str) -> CompileOutput {
         .unwrap_or_else(|e| panic!("failed compiling {}: {e}", full.display()));
     assert!(
         compiled.solid_bytes.len() <= MAX_DEPLOY_CODE_BYTES,
-        "{rel_path} .solid exceeds 64 KiB cap: {} bytes",
+        "{rel_path} .solid exceeds consensus deploy cap ({MAX_DEPLOY_CODE_BYTES} bytes): {} bytes",
         compiled.solid_bytes.len()
     );
     compiled
@@ -207,12 +207,12 @@ impl LiveDeployer {
                 }
             }
         }
-        let fallback: [u8; 32] = hex::decode(MARANAIA_V094_GENESIS_HASH_HEX)
-            .expect("valid v0.9.4 Maranaia genesis hex")
+        let fallback: [u8; 32] = hex::decode(MARANAIA_V095_GENESIS_HASH_HEX)
+            .expect("valid v0.9.5 Maranaia genesis hex")
             .try_into()
             .expect("32-byte genesis hash");
         println!(
-            "FALLBACK_GENESIS_HASH (/status omitted genesis_hash, using v0.9.4 Maranaia canonical): 0x{}",
+            "FALLBACK_GENESIS_HASH (/status omitted genesis_hash, using v0.9.5 Maranaia canonical): 0x{}",
             hex::encode(fallback)
         );
         fallback
@@ -1081,7 +1081,7 @@ fn main() {
     println!("INITIALIZED_V4_POOL (tFRC20/sUSD, dynamic hook) pool_id={v4_pool_id_hex} tx={v4_init_tx}");
 
     let manifest = json!({
-        "release_version": "0.9.4",
+        "release_version": "0.9.5",
         "contract_count": contracts.len(),
         "network": "Fortitude Maranaia Testnet",
         "chain_id": CHAIN_ID,

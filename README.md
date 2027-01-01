@@ -1,8 +1,8 @@
 # FortSwap RI — Shielded Uniswap V2 / V3 / V4 Reference Implementation for Fortitude
 
-**FortSwap RI** is the canonical open-source reference implementation of **Shielded Uniswap V2, V3, and V4** written in **Forlica (`.for`)** for the **Fortitude (`FORT`)** deterministic integer-only Solid Wasm blockchain (`wasm32-wasip2`, Protocol V17 / `v0.9.4`).
+**FortSwap RI** is the canonical open-source reference implementation of **Shielded Uniswap V2, V3, and V4** written in **Forlica (`.for`)** for the **Fortitude (`FORT`)** deterministic integer-only Solid Wasm blockchain (`wasm32-wasip2`, Protocol V18 / `v0.9.5`).
 
-Every contract compiles cleanly via `forc >= 0.9.4 --storage slots` to **`<= 65,536` bytes (`64 KiB`)** with **zero floating-point opcodes**, native **`tag40` (`ft1...` Base36)** / `bytes40` / `address` caller-tag safety, **post-quantum Plonky3 KoalaBear + Poseidon2-16 `FIP-114` Level 2 ZK-STARKs**, **`FORTCLN1` factory cloning**, and universal settlement across **any `FRC-20`, `FRC-34`, or wrapped native `FORT` (`WFORT`, `FIP-115`) pair**.
+Every contract compiles cleanly via `forc >= 0.9.4 --storage slots` to **`<= 65,536` bytes (`64 KiB`, well within Protocol `V18`'s `128 KiB` deploy cap)** with **zero floating-point opcodes**, native **`tag40` (`ft1...` Base36)** / `bytes40` / `address` caller-tag safety, **post-quantum Plonky3 KoalaBear + Poseidon2-16 `FIP-114` Level 2 ZK-STARKs**, **`FORTCLN1` factory cloning**, and universal settlement across **any `FRC-20`, `FRC-34`, or wrapped native `FORT` (`WFORT`, `FIP-115`) pair**.
 
 ---
 
@@ -147,7 +147,7 @@ Verifies every `.solid` artifact is strictly `<= 65,536` bytes, integer-only, an
 
 ### 2. Run Standalone `forc test` Unit Suite (Zero Rust / Zero Devnet Required)
 
-With `forc >= 0.9.4` installed from the public Fortitude GitHub Releases or `ghcr.io/grexie/fortitude:v0.9.4`, run in-process `FortVm` unit tests in under 1 ms:
+With `forc >= 0.9.4` installed from the public Fortitude GitHub Releases or `ghcr.io/grexie/fortitude:v0.9.5`, run in-process `FortVm` unit tests in under 1 ms:
 
 ```bash
 forc test -I contracts contracts/test/FortSwapMathTest.for
@@ -159,7 +159,7 @@ forc test -I contracts contracts/test/FortSwapMathTest.for
 cargo test --manifest-path tests/Cargo.toml --locked
 ```
 
-> **Toolchain / Lockfile Baseline (`Codex SWAP-02`):** `tests/Cargo.lock` pins the hardened `fort` (`v0.9.4` / Protocol V17) and `solid-wasm` workspace crates with `default` features (`deploy`) on Rust stable (`edition = "2021"`).
+> **Toolchain / Lockfile Baseline (`Codex SWAP-02`):** `tests/Cargo.lock` pins the hardened `fort` (`v0.9.5` / Protocol V18) and `solid-wasm` workspace crates with `default` features (`deploy`) on Rust stable (`edition = "2021"`).
 
 The test suite executes real Plonky3 KoalaBear `Fip114L2Air` STARK proofs inside `FortVm` with **genuine per-contract scoped caller tags (`Poseidon2-16(spend_sk, contract)`)** across all 7 scenarios:
 1. Exact `TickMath` boundaries/round-trips and 512-bit `mulDiv` / `mulDivRoundingUp`
@@ -183,7 +183,7 @@ The test suite executes real Plonky3 KoalaBear `Fip114L2Air` STARK proofs inside
 
 ## Historical Maranaia Testnet (`Chain 4314`) Deployment — Archived (`v0.8.7`)
 
-> **WARNING (`Codex SWAP-01`, `status: "historical-archived"`):** [`deployments/maranaia-4314.json`](deployments/maranaia-4314.json) records an **archived `v0.9.1` deployment on retired genesis `0xd3ea96d20030ba39d0af8a32b6e37ed7feca0c63b565992120583c6669002aad`**. Do **NOT** consume these contract addresses on the current Maranaia Testnet (`v0.9.4`, `genesis_hash = 0x9052935d74fd616017059ba7fc7b0806faef44e462da5f7f3a28db51668460ec`) or Mainnet (`Chain 4134`).
+> **WARNING (`Codex SWAP-01`, `status: "historical-archived"`):** [`deployments/maranaia-4314.json`](deployments/maranaia-4314.json) records an **archived `v0.9.1` deployment on retired genesis `0xd3ea96d20030ba39d0af8a32b6e37ed7feca0c63b565992120583c6669002aad`**. Do **NOT** consume these contract addresses on the current Maranaia Testnet (`v0.9.5` / Protocol `V18`, `genesis_hash = 0xc75bd28546165c461e1d2d49f44cfd314a4e84cbd72f27852d20c3012bd5f5c7`, `allocations_root = 0x4f415fce0b83400ea5f98136779969e00de39e0bc4a63133177c9ebaf0995dc8`) or Mainnet (`Chain 4134`).
 
 ### Archived Maranaia Testnet Deployments (`Chain 4314`, `v0.8.7`, Retired Genesis `79c5bed5...`)
 

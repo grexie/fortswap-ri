@@ -67,12 +67,12 @@ fn compile_contract(rel_path: &str) -> CompileOutput {
         .unwrap_or_else(|e| panic!("failed compiling {}: {e}", full.display()));
     assert!(
         compiled.component_wasm.len() <= MAX_DEPLOY_CODE_BYTES,
-        "{rel_path} exceeds 64 KiB cap: {} bytes",
+        "{rel_path} exceeds consensus deploy cap ({MAX_DEPLOY_CODE_BYTES} bytes): {} bytes",
         compiled.component_wasm.len()
     );
     assert!(
         compiled.solid_bytes.len() <= MAX_DEPLOY_CODE_BYTES,
-        "{rel_path} .solid exceeds 64 KiB cap: {} bytes",
+        "{rel_path} .solid exceeds consensus deploy cap ({MAX_DEPLOY_CODE_BYTES} bytes): {} bytes",
         compiled.solid_bytes.len()
     );
     compiled
@@ -126,9 +126,9 @@ fn k_hash(raw: &[u8]) -> ([u8; 32], KoalaDigest) {
 }
 
 fn test_genesis() -> [u8; 32] {
-    // Canonical v0.9.4 Maranaia Testnet (Chain 4314) genesis hash
-    hex::decode("9052935d74fd616017059ba7fc7b0806faef44e462da5f7f3a28db51668460ec")
-        .expect("valid v0.9.4 Maranaia genesis hex")
+    // Canonical v0.9.5 Maranaia Testnet (Chain 4314, Protocol V18) genesis hash
+    hex::decode("c75bd28546165c461e1d2d49f44cfd314a4e84cbd72f27852d20c3012bd5f5c7")
+        .expect("valid v0.9.5 Maranaia genesis hex")
         .try_into()
         .expect("32-byte genesis hash")
 }
@@ -597,8 +597,8 @@ struct World {
 impl World {
     fn new() -> Self {
         Self {
-            vm: FortVm::with_v17_defaults()
-                .expect("FortVm v17+")
+            vm: FortVm::with_v18_defaults()
+                .expect("FortVm v18+")
                 .with_chain_context(TEST_CHAIN_ID, test_genesis()),
             provider: Arc::new(MemoryStateProvider::new()),
             height: 100,
@@ -7702,8 +7702,8 @@ contract ReentCallbackFRC20 {
     {
         let genesis_b = sha3_256(b"t16-alt-genesis-hash");
         let mut w_alt = World::new();
-        w_alt.vm = FortVm::with_v17_defaults()
-            .expect("FortVm v17+")
+        w_alt.vm = FortVm::with_v18_defaults()
+            .expect("FortVm v18+")
             .with_chain_context(TEST_CHAIN_ID, genesis_b);
         w_alt.deploy(vault_addr, &vault_c, alice_vault, {
             let mut iv = Vec::new();
