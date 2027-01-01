@@ -594,6 +594,10 @@ impl World {
     }
 
     async fn deploy(&mut self, addr: Address, compiled: &CompileOutput, caller: [u8; 32], init_args: Vec<u8>) {
+        assert!(
+            !caller.iter().all(|&b| b == caller[0]),
+            "BENCH-001: synthetic constant caller_tag forbidden on deploy({addr:?}); derive real per-contract caller_tag"
+        );
         let prep = self
             .vm
             .prepare_contract_onchain(&compiled.component_wasm)
@@ -652,6 +656,10 @@ impl World {
         disclosed_value: Option<u128>,
         dt_ms: u64,
     ) -> VmExecutionResult {
+        assert!(
+            !caller.iter().all(|&b| b == caller[0]),
+            "BENCH-001: synthetic constant caller_tag forbidden on call({addr:?}); derive real per-contract caller_tag"
+        );
         self.height += 1;
         self.ts_ms += dt_ms;
         let acct = self
@@ -802,7 +810,7 @@ async fn frc34_mint(
     push_fip4_bytes(&mut pl, &enc_notes);
     push_l2_proof(&mut pl, &proof);
 
-    let out = w.call_ok(token_addr, [0x99u8; 32], pl).await;
+    let out = w.call_ok(token_addr, relayer_tag(token_addr, nonce_tag), pl).await;
     assert_eq!(out, vec![1u8]);
     let idx0 = tree.insert(d_bytes(&cm0));
     tree.insert(d_bytes(&cm1));
@@ -914,7 +922,7 @@ async fn frc34_deposit_to_escrow(
     push_fip4_bytes(&mut pl, &enc_notes);
     push_l2_proof(&mut pl, &proof);
 
-    let out = w.call_ok(token_addr, [0x99u8; 32], pl).await;
+    let out = w.call_ok(token_addr, relayer_tag(token_addr, tag), pl).await;
     assert_eq!(out, vec![1u8]);
     let ch_idx = tree.insert(d_bytes(&ch_cm));
     (ch_idx, ch_tweak, ch_map, ch_slot, ch_blind)
@@ -1018,6 +1026,13 @@ fn relayer_tag(contract: Address, label: &[u8]) -> [u8; 32] {
     let relayer_sk = sha3_256(b"fortswap-e2e-relayer-sk");
     let nonce = sha3_256(label);
     koala_derive_caller_tag_bytes(&relayer_sk, contract.as_bytes(), Some(&nonce))
+}
+
+/// Helper: derive a genuine Poseidon2 per-contract deployer caller tag (never synthetic constants).
+fn deployer_tag(contract: Address, label: &[u8]) -> [u8; 32] {
+    let deployer_sk = sha3_256(b"fortswap-e2e-deployer-sk");
+    let nonce = sha3_256(label);
+    koala_derive_caller_tag_bytes(&deployer_sk, contract.as_bytes(), Some(&nonce))
 }
 
 /// Helper: ZK-proven wallet FRC-20 shielded deposit across genuine distinct per-contract scoped tags.
@@ -3623,7 +3638,7 @@ async fn test_8_b4_faucet_and_b6_shorter_frc34_token_claim_exits() {
         let mut pl_dc = Vec::from(fip4_selector("depositCommitmentFor(tag32,bytes32)"));
         pl_dc.extend_from_slice(&alice_tag_router);
         pl_dc.extend_from_slice(&dep_nonce);
-        let dep_commit: [u8; 32] = w.call_ok(router_addr, [0u8; 32], pl_dc).await.try_into().unwrap();
+        let dep_commit: [u8; 32] = w.call_ok(router_addr, relayer_tag(router_addr, b"q-3626-3"), pl_dc).await.try_into().unwrap();
 
         let (ds_b, ds_k) = compute_domain_sep_genesis(tok, TEST_CHAIN_ID);
         let (target_h, _) = k_hash(vault_addr.as_bytes());
@@ -3734,7 +3749,7 @@ async fn test_8_b4_faucet_and_b6_shorter_frc34_token_claim_exits() {
     assert!(sw_out > 8_000);
     // Verify vault Merkle tree was NEVER touched (`nextLeafIndex() == 0`)!
     let v_leaves = u64::from_le_bytes(
-        w.call_ok(vault_addr, [0u8; 32], Vec::from(fip4_selector("nextLeafIndex()")))
+        w.call_ok(vault_addr, relayer_tag(vault_addr, b"q-3737-4"), Vec::from(fip4_selector("nextLeafIndex()")))
             .await
             .try_into()
             .unwrap(),
@@ -3745,7 +3760,7 @@ async fn test_8_b4_faucet_and_b6_shorter_frc34_token_claim_exits() {
     let mut pl_chk = Vec::from(fip4_selector("escrowClaimAmount(tag32,bytes32)"));
     pl_chk.extend_from_slice(vault_addr.as_bytes());
     pl_chk.extend_from_slice(&swap_claim);
-    assert_eq!(read_u128_le(&w.call_ok(seur, [0u8; 32], pl_chk).await), sw_out);
+    assert_eq!(read_u128_le(&w.call_ok(seur, relayer_tag(seur, b"q-3748-5"), pl_chk).await), sw_out);
 
     let (vault_h_b, vault_h_k) = k_hash(vault_addr.as_bytes());
     let redeem_token_claim = |tok: Address, ds_b: [u8; 32], ds_k: KoalaDigest, c_nonce: KoalaDigest, c_cm: [u8; 32], amt: u128, seed: u8| {
@@ -3867,7 +3882,7 @@ async fn test_8_b4_faucet_and_b6_shorter_frc34_token_claim_exits() {
     let mut pl_chk2 = Vec::from(fip4_selector("escrowClaimAmount(tag32,bytes32)"));
     pl_chk2.extend_from_slice(vault_addr.as_bytes());
     pl_chk2.extend_from_slice(&mix_claim);
-    let mix_out = read_u128_le(&w.call_ok(seur, [0u8; 32], pl_chk2).await);
+    let mix_out = read_u128_le(&w.call_ok(seur, relayer_tag(seur, b"q-3870-6"), pl_chk2).await);
     assert!(mix_out > 4_000);
     assert_eq!(w.call_ok(seur, relayer_tag(seur, b"redeem-mix"), redeem_token_claim(seur, ds_e_b, ds_e_k, mix_nonce, mix_claim, mix_out, 88)).await, vec![1u8]);
 }
@@ -3921,8 +3936,8 @@ async fn test_9_b8_wfort_and_native_fort_router_paths() {
     let mut init_v = Vec::new();
     init_v.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
     init_v.extend_from_slice(&test_genesis());
-    w.deploy(vault_addr, &vault_c, [0x61; 32], init_v).await;
-    w.deploy(pair_impl, &pair_c, [0x62; 32], Vec::new()).await;
+    w.deploy(vault_addr, &vault_c, deployer_tag(vault_addr, b"dep-3924-7"), init_v).await;
+    w.deploy(pair_impl, &pair_c, deployer_tag(pair_impl, b"dep-3925-8"), Vec::new()).await;
 
     let mut init_f = Vec::new();
     init_f.extend_from_slice(&alice_tag_router);
@@ -3938,7 +3953,7 @@ async fn test_9_b8_wfort_and_native_fort_router_paths() {
     init_r.extend_from_slice(wfort_addr.as_bytes());
     w.deploy(router_addr, &router_c, alice_tag_router, init_r).await;
 
-    let got_wfort = w.call_ok(router_addr, [0u8; 32], Vec::from(fip4_selector("WFORT()"))).await;
+    let got_wfort = w.call_ok(router_addr, relayer_tag(router_addr, b"q-3941-9"), Vec::from(fip4_selector("WFORT()"))).await;
     assert_eq!(got_wfort, wfort_addr.as_bytes());
 
     let one_fort: u128 = 1_000_000_000_000_000_000;
@@ -3958,7 +3973,7 @@ async fn test_9_b8_wfort_and_native_fort_router_paths() {
     assert_eq!(read_u128_le(&dep_out), 10 * one_fort);
     assert_backing(&w, 10 * one_fort);
 
-    let bk_out = w.call_ok(wfort_addr, [0u8; 32], Vec::from(fip4_selector("backing()"))).await;
+    let bk_out = w.call_ok(wfort_addr, relayer_tag(wfort_addr, b"q-3961-10"), Vec::from(fip4_selector("backing()"))).await;
     assert_eq!(read_u128_le(&bk_out[0..16]), 10 * one_fort);
     assert_eq!(read_u128_le(&bk_out[16..32]), 10 * one_fort);
 
@@ -4108,12 +4123,12 @@ async fn test_9_b8_wfort_and_native_fort_router_paths() {
     let mut pl_gp = Vec::from(fip4_selector("getPair(tag32,tag32)"));
     pl_gp.extend_from_slice(tusd_addr.as_bytes());
     pl_gp.extend_from_slice(wfort_addr.as_bytes());
-    let pair_addr = Address(w.call_ok(factory_addr, [0u8; 32], pl_gp).await.try_into().unwrap());
+    let pair_addr = Address(w.call_ok(factory_addr, relayer_tag(factory_addr, b"q-4111-11"), pl_gp).await.try_into().unwrap());
 
     let mut pl_lp = Vec::from(fip4_selector("userLpCredit(tag32,tag32)"));
     pl_lp.extend_from_slice(&alice_tag_router);
     pl_lp.extend_from_slice(pair_addr.as_bytes());
-    let alice_lp = read_u256_u128(&w.call_ok(router_addr, [0u8; 32], pl_lp).await);
+    let alice_lp = read_u256_u128(&w.call_ok(router_addr, relayer_tag(router_addr, b"q-4116-12"), pl_lp).await);
     assert!(alice_lp > 0);
 
     let rm_payout: u128 = 2 * one_fort;
@@ -4245,8 +4260,8 @@ contract OptInFeeReceiver is IFortSwapV2FeeReceiver {
     let mut init_v = Vec::new();
     init_v.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
     init_v.extend_from_slice(&test_genesis());
-    w.deploy(vault_addr, &vault_c, [0x11; 32], init_v).await;
-    w.deploy(pair_impl, &pair_c, [0x12; 32], Vec::new()).await;
+    w.deploy(vault_addr, &vault_c, deployer_tag(vault_addr, b"dep-4248-13"), init_v).await;
+    w.deploy(pair_impl, &pair_c, deployer_tag(pair_impl, b"dep-4249-14"), Vec::new()).await;
 
     let mut init_v2f = Vec::new();
     init_v2f.extend_from_slice(&bob_tag_v2f);
@@ -4366,7 +4381,7 @@ contract OptInFeeReceiver is IFortSwapV2FeeReceiver {
     assert!(read_u256_u128(&rem_out[32..64]) >= 49 * one);
 
     // --- SWAP-013(c): V3Pool.collectTo delivers each leg to distinct per-contract scoped tags ---
-    w.deploy(v3p_impl, &v3p_c, [0x21; 32], Vec::new()).await;
+    w.deploy(v3p_impl, &v3p_c, deployer_tag(v3p_impl, b"dep-4369-15"), Vec::new()).await;
 
     let mut init_v3f = Vec::new();
     init_v3f.extend_from_slice(&bob_tag_v2f);
@@ -4530,7 +4545,7 @@ contract OptInFeeReceiver is IFortSwapV2FeeReceiver {
     pl_ca.extend_from_slice(router_addr.as_bytes());
     pl_ca.extend_from_slice(wfort_addr.as_bytes());
     pl_ca.extend_from_slice(&ex_claim);
-    let excess_amt = read_u128_le(&w.call_ok(vault_addr, [0u8; 32], pl_ca).await);
+    let excess_amt = read_u128_le(&w.call_ok(vault_addr, relayer_tag(vault_addr, b"q-4533-16"), pl_ca).await);
     assert!(excess_amt > 100_000_000_000_000_000, "expected >0.1 FORT excess claim, got {excess_amt}");
     let mut vtree = ClientShieldedTree::new();
     vault_claim_to_note(&mut w, vault_addr, &vault_c, &mut vtree, router_addr, wfort_addr, ex_sec, ex_non, bob_pk, excess_amt, b"m5-redeem").await;
@@ -4669,7 +4684,7 @@ contract V4TokenClaimCaller is IUnlockCallback {
         init.extend_from_slice(&1_000_000u128.to_le_bytes());
         init.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
         init.extend_from_slice(&test_genesis());
-        w.deploy(sgold, &faucet34_c, [0x31; 32], init).await;
+        w.deploy(sgold, &faucet34_c, deployer_tag(sgold, b"dep-4672-17"), init).await;
     }
 
     let mut init_v = Vec::new();
@@ -4677,7 +4692,7 @@ contract V4TokenClaimCaller is IUnlockCallback {
     init_v.extend_from_slice(&test_genesis());
     w.deploy(vault_addr, &vault_c, alice_tag_vault, init_v).await;
 
-    w.deploy(v3p_impl, &v3p_c, [0x32; 32], Vec::new()).await;
+    w.deploy(v3p_impl, &v3p_c, deployer_tag(v3p_impl, b"dep-4680-18"), Vec::new()).await;
 
     let mut init_v3f = Vec::new();
     init_v3f.extend_from_slice(&alice_tag_v3f);
@@ -4686,18 +4701,18 @@ contract V4TokenClaimCaller is IUnlockCallback {
     init_v3f.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
     w.deploy(v3f_addr, &v3f_c, alice_tag_v3f, init_v3f).await;
 
-    w.deploy(math_addr, &math_c, [0x33; 32], Vec::new()).await;
+    w.deploy(math_addr, &math_c, deployer_tag(math_addr, b"dep-4689-19"), Vec::new()).await;
     let mut init_pm = Vec::new();
     init_pm.extend_from_slice(vault_addr.as_bytes());
     init_pm.extend_from_slice(math_addr.as_bytes());
-    w.deploy(v4pm_addr, &v4pm_c, [0x34; 32], init_pm).await;
+    w.deploy(v4pm_addr, &v4pm_c, deployer_tag(v4pm_addr, b"dep-4693-20"), init_pm).await;
 
     let mut init_h = Vec::new();
     init_h.extend_from_slice(v4pm_addr.as_bytes());
     init_h.extend_from_slice(&500u32.to_le_bytes());
     init_h.extend_from_slice(&250u32.to_le_bytes());
     init_h.extend_from_slice(&3000u32.to_le_bytes());
-    w.deploy(hook_addr, &hook_c, [0x35; 32], init_h).await;
+    w.deploy(hook_addr, &hook_c, deployer_tag(hook_addr, b"dep-4700-21"), init_h).await;
 
     let mut init_r4 = Vec::new();
     init_r4.extend_from_slice(v4pm_addr.as_bytes());
@@ -4706,11 +4721,11 @@ contract V4TokenClaimCaller is IUnlockCallback {
     init_r4.extend_from_slice(&genesis);
     w.deploy(v4r_addr, &v4r_c, alice_tag_v4r, init_r4).await;
 
-    w.deploy(bad_hook_addr, &bad_fee_hook_c, [0x36; 32], Vec::new()).await;
+    w.deploy(bad_hook_addr, &bad_fee_hook_c, deployer_tag(bad_hook_addr, b"dep-4709-22"), Vec::new()).await;
     let mut init_tc = Vec::new();
     init_tc.extend_from_slice(v4pm_addr.as_bytes());
     init_tc.extend_from_slice(vault_addr.as_bytes());
-    w.deploy(v4_tc_addr, &v4_tok_claim_c, [0x37; 32], init_tc).await;
+    w.deploy(v4_tc_addr, &v4_tok_claim_c, deployer_tag(v4_tc_addr, b"dep-4713-23"), init_tc).await;
 
     // --- R4-7 / SWAP-015: reject tag32(0) in V3Factory AND V4PoolManager ---
     let mut pl_v3_z = Vec::from(fip4_selector("createPool(tag32,tag32,u32)"));
@@ -4859,7 +4874,7 @@ contract V4TokenClaimCaller is IUnlockCallback {
     let mut pl_eca = Vec::from(fip4_selector("escrowClaimAmount(tag32,bytes32)"));
     pl_eca.extend_from_slice(vault_addr.as_bytes());
     pl_eca.extend_from_slice(&last_tok_claim);
-    assert_eq!(read_u128_le(&w.call_ok(sgold, [0u8; 32], pl_eca).await), last_tok_out);
+    assert_eq!(read_u128_le(&w.call_ok(sgold, relayer_tag(sgold, b"q-4862-24"), pl_eca).await), last_tok_out);
     {
         let c_nf = d_bytes(&p2_sponge(DOM_FS_CLAIM_NF, &[gds_k, tc_sec, vh_k, bytes32_to_koala_strict(&last_tok_claim).unwrap()]));
         let m0 = d_hash(b"m0");
@@ -5183,7 +5198,7 @@ contract V4TokenClaimCaller is IUnlockCallback {
     let mut pl_eca2 = Vec::from(fip4_selector("escrowClaimAmount(tag32,bytes32)"));
     pl_eca2.extend_from_slice(vault_addr.as_bytes());
     pl_eca2.extend_from_slice(&v4_tc_claim);
-    assert_eq!(read_u128_le(&w.call_ok(sgold, [0u8; 32], pl_eca2).await), v4_tc_got);
+    assert_eq!(read_u128_le(&w.call_ok(sgold, relayer_tag(sgold, b"q-5186-25"), pl_eca2).await), v4_tc_got);
 
     // Honest LP removes 100% of [-600, 600] in V4 (clearing ticks!) -> MUST collect principal + earned fees!
     let mut pl_v4_hb = Vec::from(fip4_selector("modifyLiquidity(bytes32,tag32,tag32,bytes32,i32,i32,int128,bytes32,bytes32,bytes,u64)"));
@@ -5241,7 +5256,7 @@ contract V4TokenClaimCaller is IUnlockCallback {
         init.extend_from_slice(&100_000u128.to_le_bytes()); // faucetAmount = 100_000
         init.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
         init.extend_from_slice(&test_genesis());
-        w.deploy(cap_tok_addr, &faucet34_c, [0x38; 32], init).await;
+        w.deploy(cap_tok_addr, &faucet34_c, deployer_tag(cap_tok_addr, b"dep-5244-26"), init).await;
     }
     let (cds_b, cds_k) = compute_domain_sep_genesis(cap_tok_addr, TEST_CHAIN_ID);
     let build_faucet = |lbl: &[u8], seed: u8| {
@@ -5391,13 +5406,13 @@ contract SyncLeakTester is IUnlockCallback {
     let mut init_v = Vec::new();
     init_v.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
     init_v.extend_from_slice(&test_genesis());
-    w.deploy(vault_addr, &vault_c, [0x41; 32], init_v).await;
-    w.deploy(math_addr, &math_c, [0x42; 32], Vec::new()).await;
+    w.deploy(vault_addr, &vault_c, deployer_tag(vault_addr, b"dep-5394-27"), init_v).await;
+    w.deploy(math_addr, &math_c, deployer_tag(math_addr, b"dep-5395-28"), Vec::new()).await;
 
     let mut init_pm = Vec::new();
     init_pm.extend_from_slice(vault_addr.as_bytes());
     init_pm.extend_from_slice(math_addr.as_bytes());
-    w.deploy(pm_addr, &v4pm_c, [0x43; 32], init_pm).await;
+    w.deploy(pm_addr, &v4pm_c, deployer_tag(pm_addr, b"dep-5400-29"), init_pm).await;
 
     let mut init_r = Vec::new();
     init_r.extend_from_slice(pm_addr.as_bytes());
@@ -5406,11 +5421,11 @@ contract SyncLeakTester is IUnlockCallback {
     init_r.extend_from_slice(&genesis);
     w.deploy(r_addr, &v4r_c, alice_r, init_r).await;
 
-    w.deploy(hook_addr, &reent_hook_c, [0x44; 32], pm_addr.as_bytes().to_vec()).await;
+    w.deploy(hook_addr, &reent_hook_c, deployer_tag(hook_addr, b"dep-5409-30"), pm_addr.as_bytes().to_vec()).await;
     let mut init_sync = Vec::new();
     init_sync.extend_from_slice(pm_addr.as_bytes());
     init_sync.extend_from_slice(vault_addr.as_bytes());
-    w.deploy(sync_addr, &sync_tester_c, [0x45; 32], init_sync).await;
+    w.deploy(sync_addr, &sync_tester_c, deployer_tag(sync_addr, b"dep-5413-31"), init_sync).await;
 
     // 1. Initialize pool with ReentrantPoolHook and add liquidity
     let mut pl_i = Vec::from(fip4_selector("initialize(tag32,tag32,u32,i32,tag32,uint256)"));
@@ -5601,13 +5616,13 @@ async fn test_13_regression_swap004_005_006_bound_funding_and_circuit_binding() 
     let mut init_wf = Vec::new();
     init_wf.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
     init_wf.extend_from_slice(&genesis);
-    w.deploy(wfort_addr, &wfort_c, [0x51; 32], init_wf).await;
+    w.deploy(wfort_addr, &wfort_c, deployer_tag(wfort_addr, b"dep-5604-32"), init_wf).await;
 
     let mut init_v = Vec::new();
     init_v.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
     init_v.extend_from_slice(&test_genesis());
     w.deploy(vault_addr, &vault_c, alice_v, init_v).await;
-    w.deploy(pair_impl, &pair_c, [0x52; 32], Vec::new()).await;
+    w.deploy(pair_impl, &pair_c, deployer_tag(pair_impl, b"dep-5610-33"), Vec::new()).await;
 
     let mut init_v2f = Vec::new();
     init_v2f.extend_from_slice(&alice_v2r);
@@ -5623,7 +5638,7 @@ async fn test_13_regression_swap004_005_006_bound_funding_and_circuit_binding() 
     init_v2r.extend_from_slice(wfort_addr.as_bytes());
     w.deploy(v2r_addr, &v2r_c, alice_v2r, init_v2r).await;
 
-    w.deploy(v3p_impl, &v3p_c, [0x53; 32], Vec::new()).await;
+    w.deploy(v3p_impl, &v3p_c, deployer_tag(v3p_impl, b"dep-5626-34"), Vec::new()).await;
 
     let mut init_v3f = Vec::new();
     init_v3f.extend_from_slice(&alice_v2r);
@@ -5635,11 +5650,11 @@ async fn test_13_regression_swap004_005_006_bound_funding_and_circuit_binding() 
     init_v3pm.extend_from_slice(&genesis);
     w.deploy(v3pm_addr, &v3pm_c, scoped_tag(&alice_sk_raw, v3pm_addr), init_v3pm).await;
 
-    w.deploy(math_addr, &math_c, [0x55; 32], Vec::new()).await;
+    w.deploy(math_addr, &math_c, deployer_tag(math_addr, b"dep-5638-35"), Vec::new()).await;
     let mut init_pm = Vec::new();
     init_pm.extend_from_slice(vault_addr.as_bytes());
     init_pm.extend_from_slice(math_addr.as_bytes());
-    w.deploy(v4pm_addr, &v4pm_c, [0x56; 32], init_pm).await;
+    w.deploy(v4pm_addr, &v4pm_c, deployer_tag(v4pm_addr, b"dep-5642-36"), init_pm).await;
     let mut init_r4 = Vec::new();
     init_r4.extend_from_slice(v4pm_addr.as_bytes());
     init_r4.extend_from_slice(vault_addr.as_bytes());
@@ -5905,17 +5920,17 @@ async fn test_13_regression_swap004_005_006_bound_funding_and_circuit_binding() 
     pl_bk_q.extend_from_slice(v3_pool.as_bytes());
     pl_bk_q.extend_from_slice(tok_a.as_bytes());
     pl_bk_q.extend_from_slice(&ih_v3m);
-    assert_eq!(w.call_ok(vault_addr, [0u8; 32], pl_bk_q).await, ref_bk0.as_bytes().to_vec());
+    assert_eq!(w.call_ok(vault_addr, relayer_tag(vault_addr, b"q-5908-37"), pl_bk_q).await, ref_bk0.as_bytes().to_vec());
     let mut pl_ca = Vec::from(fip4_selector("claimAmount(tag32,tag32,bytes32)"));
     pl_ca.extend_from_slice(ref_bk0.as_bytes());
     pl_ca.extend_from_slice(tok_a.as_bytes());
     pl_ca.extend_from_slice(&ref_cl0);
-    assert_eq!(read_u128_le(&w.call_ok(vault_addr, [0u8; 32], pl_ca).await), expected_refund0);
+    assert_eq!(read_u128_le(&w.call_ok(vault_addr, relayer_tag(vault_addr, b"q-5913-38"), pl_ca).await), expected_refund0);
     let mut pl_cass = Vec::from(fip4_selector("claimAsset(tag32,tag32,bytes32)"));
     pl_cass.extend_from_slice(ref_bk0.as_bytes());
     pl_cass.extend_from_slice(tok_a.as_bytes());
     pl_cass.extend_from_slice(&ref_cl0);
-    assert_eq!(w.call_ok(vault_addr, [0u8; 32], pl_cass).await, tok_a.as_bytes().to_vec());
+    assert_eq!(w.call_ok(vault_addr, relayer_tag(vault_addr, b"q-5918-39"), pl_cass).await, tok_a.as_bytes().to_vec());
     let mut vtree = ClientShieldedTree::new();
     vault_claim_to_note(&mut w, vault_addr, &vault_c, &mut vtree, ref_bk0, tok_a, ref_sec0, ref_non0, alice_pk, expected_refund0, b"t13-ref0-cl").await;
 
@@ -6307,7 +6322,7 @@ contract VaultSelfDepositCaller {
     // supportsInterface(IFRC20 = 0xb03c3088) == true
     let mut pl_si = Vec::from(fip4_selector("supportsInterface(bytes4)"));
     pl_si.extend_from_slice(&[0xb0, 0x3c, 0x30, 0x88]);
-    assert_eq!(w.call_ok(wfort_addr, [0u8; 32], pl_si).await, vec![1u8], "SWAP-008: WFORT must directly inherit IFRC20");
+    assert_eq!(w.call_ok(wfort_addr, relayer_tag(wfort_addr, b"q-6310-40"), pl_si).await, vec![1u8], "SWAP-008: WFORT must directly inherit IFRC20");
 
     // Inject +777 wei unsolicited native FORT custody directly into WFORT host custody state!
     let mut excess_batch = StateWriteBatch::default();
@@ -6338,7 +6353,7 @@ contract VaultSelfDepositCaller {
     let mut init_vz = Vec::new();
     init_vz.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
     init_vz.extend_from_slice(&test_genesis());
-    w.deploy(vault_zero, &vault_c, [0x61; 32], init_vz).await;
+    w.deploy(vault_zero, &vault_c, deployer_tag(vault_zero, b"dep-6341-41"), init_vz).await;
 
     let mut init_34_leg = Vec::new();
     push_fip4_bytes(&mut init_34_leg, b"sTOK");
@@ -6352,7 +6367,7 @@ contract VaultSelfDepositCaller {
     init_34.extend_from_slice(&test_genesis());
     w.deploy(tok34, &frc34_c, relayer_tag(tok34, b"t14-34"), init_34.clone()).await;
     w.deploy(leg34, &legacy34_c, relayer_tag(leg34, b"t14-leg"), init_34).await;
-    w.deploy(griefer_addr, &griefer_c, [0x65; 32], Vec::new()).await;
+    w.deploy(griefer_addr, &griefer_c, deployer_tag(griefer_addr, b"dep-6355-42"), Vec::new()).await;
 
     // --- SWAP-009: Non-opted-in escrow target reverts; cross-caller claim-ID griefing is impossible! ---
     let mut t34_tree = ClientShieldedTree::new();
@@ -6494,11 +6509,11 @@ contract VaultSelfDepositCaller {
     let mut pl_chk_g = Vec::from(fip4_selector("escrowClaimAmount(tag32,bytes32)"));
     pl_chk_g.extend_from_slice(griefer_addr.as_bytes());
     pl_chk_g.extend_from_slice(&shared_cm);
-    assert_eq!(read_u128_le(&w.call_ok(tok34, [0u8; 32], pl_chk_g).await), 1);
+    assert_eq!(read_u128_le(&w.call_ok(tok34, relayer_tag(tok34, b"q-6497-43"), pl_chk_g).await), 1);
     let mut pl_chk_v = Vec::from(fip4_selector("escrowClaimAmount(tag32,bytes32)"));
     pl_chk_v.extend_from_slice(vault_zero.as_bytes());
     pl_chk_v.extend_from_slice(&shared_cm);
-    assert_eq!(read_u128_le(&w.call_ok(tok34, [0u8; 32], pl_chk_v).await), 1_000);
+    assert_eq!(read_u128_le(&w.call_ok(tok34, relayer_tag(tok34, b"q-6501-44"), pl_chk_v).await), 1_000);
 
     // --- SWAP-011 / Blocker #5: Legacy FRC-34 steward path cleanly removed (kind 3 detected & rejected), Vault reentrancy & self-disburse blocked ---
     let mut pl_ak = Vec::from(fip4_selector("assetKind(tag32)"));
@@ -6609,16 +6624,16 @@ contract VaultSelfDepositCaller {
     pl_vca1.extend_from_slice(griefer_addr.as_bytes());
     pl_vca1.extend_from_slice(big_a.as_bytes());
     pl_vca1.extend_from_slice(&shared_v_cm);
-    assert_eq!(read_u128_le(&w.call_ok(vault_zero, [0u8; 32], pl_vca1).await), 1);
+    assert_eq!(read_u128_le(&w.call_ok(vault_zero, relayer_tag(vault_zero, b"q-6612-45"), pl_vca1).await), 1);
 
     let mut pl_vca2 = Vec::from(fip4_selector("claimAmount(tag32,tag32,bytes32)"));
     pl_vca2.extend_from_slice(griefer2_addr.as_bytes());
     pl_vca2.extend_from_slice(big_a.as_bytes());
     pl_vca2.extend_from_slice(&shared_v_cm);
-    assert_eq!(read_u128_le(&w.call_ok(vault_zero, [0u8; 32], pl_vca2).await), 200);
+    assert_eq!(read_u128_le(&w.call_ok(vault_zero, relayer_tag(vault_zero, b"q-6618-46"), pl_vca2).await), 200);
 
     // --- SWAP-012: 512-bit V2Pair K-check & V2Router.getAmountOut at reserves = 4e35 (r0*r1*1e6 > u256::MAX!) ---
-    w.deploy(pair_impl, &pair_c, [0x68; 32], Vec::new()).await;
+    w.deploy(pair_impl, &pair_c, deployer_tag(pair_impl, b"dep-6621-47"), Vec::new()).await;
     let v2f_caller = scoped_tag(&alice_sk_raw, v2f_addr);
     let mut init_f = Vec::new();
     init_f.extend_from_slice(&v2f_caller);
@@ -6665,7 +6680,7 @@ contract VaultSelfDepositCaller {
     pl_gao.extend_from_slice(&u256_le(big_in));
     pl_gao.extend_from_slice(&u256_le(big_res));
     pl_gao.extend_from_slice(&u256_le(big_res));
-    let expected_out = read_u256_u128(&w.call_ok(v2r_addr, [0u8; 32], pl_gao).await);
+    let expected_out = read_u256_u128(&w.call_ok(v2r_addr, relayer_tag(v2r_addr, b"q-6668-48"), pl_gao).await);
     assert!(expected_out > 994_000_000_000_000_000_000_000_000_000_000);
 
     // Execute real swap on V2Pair at 4e35 reserves (exercises 512-bit mul512 K-check!)
@@ -6802,7 +6817,7 @@ contract ReentrantInitHook is IHooks {
         bad_v.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
         bad_v.extend_from_slice(&[0u8; 32]);
         let bad_v_addr = Address([0x81; 32]);
-        w.deploy(bad_v_addr, &vault_c, [0x11; 32], Vec::new()).await;
+        w.deploy(bad_v_addr, &vault_c, deployer_tag(bad_v_addr, b"dep-6805-49"), Vec::new()).await;
         let mut pl = Vec::from(INIT_SELECTOR);
         pl.extend_from_slice(&bad_v);
         assert!(!matches!(w.call(bad_v_addr, relayer_tag(bad_v_addr, b"t15-init"), pl).await.status, VmStatus::Success(_)), "Vault must reject zero genesisHash");
@@ -6817,7 +6832,7 @@ contract ReentrantInitHook is IHooks {
         bad_34.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
         bad_34.extend_from_slice(&[0u8; 32]);
         let bad_34_addr = Address([0x82; 32]);
-        w.deploy(bad_34_addr, &frc34_c, [0x12; 32], Vec::new()).await;
+        w.deploy(bad_34_addr, &frc34_c, deployer_tag(bad_34_addr, b"dep-6820-50"), Vec::new()).await;
         let mut pl34 = Vec::from(INIT_SELECTOR);
         pl34.extend_from_slice(&bad_34);
         assert!(!matches!(w.call(bad_34_addr, relayer_tag(bad_34_addr, b"t15-init"), pl34).await.status, VmStatus::Success(_)), "ShieldedFRC34Token must reject zero genesisHash");
@@ -6833,7 +6848,7 @@ contract ReentrantInitHook is IHooks {
         bad_t34.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
         bad_t34.extend_from_slice(&[0u8; 32]);
         let bad_t34_addr = Address([0x83; 32]);
-        w.deploy(bad_t34_addr, &faucet34_c, [0x13; 32], Vec::new()).await;
+        w.deploy(bad_t34_addr, &faucet34_c, deployer_tag(bad_t34_addr, b"dep-6836-51"), Vec::new()).await;
         let mut plt34 = Vec::from(INIT_SELECTOR);
         plt34.extend_from_slice(&bad_t34);
         assert!(!matches!(w.call(bad_t34_addr, relayer_tag(bad_t34_addr, b"t15-init"), plt34).await.status, VmStatus::Success(_)), "TestShieldedFRC34Token must reject zero genesisHash");
@@ -6869,8 +6884,8 @@ contract ReentrantInitHook is IHooks {
     let mut init_wf = Vec::new();
     init_wf.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
     init_wf.extend_from_slice(&genesis);
-    w.deploy(wfort_addr, &wfort_c, [0x94; 32], init_wf.clone()).await;
-    w.deploy(vault_addr, &vault_c, [0x95; 32], init_wf).await;
+    w.deploy(wfort_addr, &wfort_c, deployer_tag(wfort_addr, b"dep-6872-52"), init_wf.clone()).await;
+    w.deploy(vault_addr, &vault_c, deployer_tag(vault_addr, b"dep-6873-53"), init_wf).await;
 
     let mut init_susd = Vec::new();
     push_fip4_bytes(&mut init_susd, b"sUSD");
@@ -6881,7 +6896,7 @@ contract ReentrantInitHook is IHooks {
     init_susd.extend_from_slice(&10_000_000u128.to_le_bytes());
     init_susd.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
     init_susd.extend_from_slice(&genesis);
-    w.deploy(susd_addr, &frc34_c, [0x96; 32], init_susd).await;
+    w.deploy(susd_addr, &frc34_c, deployer_tag(susd_addr, b"dep-6884-54"), init_susd).await;
 
     let mut init_sgold = Vec::new();
     push_fip4_bytes(&mut init_sgold, b"sGOLD");
@@ -6893,16 +6908,16 @@ contract ReentrantInitHook is IHooks {
     init_sgold.extend_from_slice(&100_000u128.to_le_bytes());
     init_sgold.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
     init_sgold.extend_from_slice(&genesis);
-    w.deploy(sgold_addr, &faucet34_c, [0x97; 32], init_sgold).await;
+    w.deploy(sgold_addr, &faucet34_c, deployer_tag(sgold_addr, b"dep-6896-55"), init_sgold).await;
 
     // Verify Minor #2 getters & domainSeparator binding
     for addr in [vault_addr, susd_addr, sgold_addr] {
-        assert_eq!(w.call_ok(addr, [0u8; 32], Vec::from(fip4_selector("genesisHash()"))).await, genesis.to_vec());
+        assert_eq!(w.call_ok(addr, relayer_tag(addr, b"q-6900-56"), Vec::from(fip4_selector("genesisHash()"))).await, genesis.to_vec());
         let expected_ds = compute_domain_sep_genesis(addr, TEST_CHAIN_ID).0;
-        assert_eq!(w.call_ok(addr, [0u8; 32], Vec::from(fip4_selector("domainSeparator()"))).await, expected_ds.to_vec());
+        assert_eq!(w.call_ok(addr, relayer_tag(addr, b"q-6902-57"), Vec::from(fip4_selector("domainSeparator()"))).await, expected_ds.to_vec());
     }
 
-    w.deploy(helper_addr, &target_helper_c, [0x98; 32], Vec::new()).await;
+    w.deploy(helper_addr, &target_helper_c, deployer_tag(helper_addr, b"dep-6905-58"), Vec::new()).await;
 
     // --- BLOCKER #1 & #2: Exact 1-wei FakeToken refundClaim poisoning attack against Alice's surplus & expired refunds ---
     let (_, vds_k) = compute_domain_sep_genesis(vault_addr, TEST_CHAIN_ID);
@@ -6980,12 +6995,12 @@ contract ReentrantInitHook is IHooks {
     pl_ca1.extend_from_slice(bk1.as_bytes());
     pl_ca1.extend_from_slice(tok_a.as_bytes());
     pl_ca1.extend_from_slice(&r_claim);
-    assert_eq!(read_u128_le(&w.call_ok(vault_addr, [0u8; 32], pl_ca1).await), 20_000);
+    assert_eq!(read_u128_le(&w.call_ok(vault_addr, relayer_tag(vault_addr, b"q-6983-59"), pl_ca1).await), 20_000);
     let mut pl_cass1 = Vec::from(fip4_selector("claimAsset(tag32,tag32,bytes32)"));
     pl_cass1.extend_from_slice(bk1.as_bytes());
     pl_cass1.extend_from_slice(tok_a.as_bytes());
     pl_cass1.extend_from_slice(&r_claim);
-    assert_eq!(w.call_ok(vault_addr, [0u8; 32], pl_cass1).await, tok_a.as_bytes().to_vec());
+    assert_eq!(w.call_ok(vault_addr, relayer_tag(vault_addr, b"q-6988-60"), pl_cass1).await, tok_a.as_bytes().to_vec());
 
     let mut vtree = ClientShieldedTree::new();
     vault_claim_to_note(&mut w, vault_addr, &vault_c, &mut vtree, bk1, tok_a, r_sec, r_non, alice_pk, 20_000, b"t15-bk1").await;
@@ -7004,7 +7019,7 @@ contract ReentrantInitHook is IHooks {
     pl_cass2.extend_from_slice(bk2.as_bytes());
     pl_cass2.extend_from_slice(tok_a.as_bytes());
     pl_cass2.extend_from_slice(&r_claim);
-    assert_eq!(w.call_ok(vault_addr, [0u8; 32], pl_cass2).await, tok_a.as_bytes().to_vec());
+    assert_eq!(w.call_ok(vault_addr, relayer_tag(vault_addr, b"q-7007-61"), pl_cass2).await, tok_a.as_bytes().to_vec());
     vault_claim_to_note(&mut w, vault_addr, &vault_c, &mut vtree, bk2, tok_a, r_sec, r_non, alice_pk, 25_000, b"t15-bk2").await;
 
     // 1f. `boundUsed[bk]` MUST permanently prevent re-funding an already consumed/refunded `bk`!
@@ -7023,7 +7038,7 @@ contract ReentrantInitHook is IHooks {
     }
 
     // --- BLOCKER #3: Eve pushing 1 wei of token1 and front-running `V2Pair.mint(alice_pair)` MUST REVERT! ---
-    w.deploy(pair_impl, &pair_c, [0x99; 32], Vec::new()).await;
+    w.deploy(pair_impl, &pair_c, deployer_tag(pair_impl, b"dep-7026-62"), Vec::new()).await;
     let v2f_caller = scoped_tag(&alice_sk_raw, v2f_addr);
     let mut init_v2f = Vec::new();
     init_v2f.extend_from_slice(&v2f_caller);
@@ -7227,7 +7242,7 @@ contract ReentrantInitHook is IHooks {
         let mut pl_eca = Vec::from(fip4_selector("escrowClaimAmount(tag32,bytes32)"));
         pl_eca.extend_from_slice(vault_addr.as_bytes());
         pl_eca.extend_from_slice(&victim_claim_b);
-        assert_eq!(read_u128_le(&w.call_ok(tok_addr, [0u8; 32], pl_eca).await), 100_001);
+        assert_eq!(read_u128_le(&w.call_ok(tok_addr, relayer_tag(tok_addr, b"q-7230-63"), pl_eca).await), 100_001);
 
         // Alice redeems full 100_001 via `shieldedClaimFromEscrow`!
         let claim_nf = p2_sponge(DOM_FS_CLAIM_NF, &[tds_k, vc_sec, vh_k, victim_claim]);
@@ -7286,7 +7301,7 @@ contract ReentrantInitHook is IHooks {
     }
 
     // --- MINOR #1: `FortSwapV4PoolManager.initialize` rechecks `sqrtPriceX96 == 0` after `beforeInitialize` ---
-    w.deploy(math_addr, &math_c, [0x9C; 32], Vec::new()).await;
+    w.deploy(math_addr, &math_c, deployer_tag(math_addr, b"dep-7289-64"), Vec::new()).await;
     let mut init_v4pm = Vec::new();
     init_v4pm.extend_from_slice(vault_addr.as_bytes());
     init_v4pm.extend_from_slice(math_addr.as_bytes());
@@ -7299,7 +7314,7 @@ contract ReentrantInitHook is IHooks {
     init_rh.extend_from_slice(tok_b.as_bytes());
     init_rh.extend_from_slice(&3000u32.to_le_bytes());
     init_rh.extend_from_slice(&60i32.to_le_bytes());
-    w.deploy(reent_hook, &reent_init_hook_c, [0x9E; 32], init_rh).await;
+    w.deploy(reent_hook, &reent_init_hook_c, deployer_tag(reent_hook, b"dep-7302-65"), init_rh).await;
 
     let mut pl_ri = Vec::from(fip4_selector("initialize(tag32,tag32,u32,i32,tag32,uint256)"));
     pl_ri.extend_from_slice(tok_a.as_bytes());
@@ -7324,7 +7339,7 @@ contract ReentrantInitHook is IHooks {
     pl_ov_q.extend_from_slice(&big_2e40);
     pl_ov_q.extend_from_slice(&big_1e40);
     assert!(
-        !matches!(w.call(v2r_addr, [0u8; 32], pl_ov_q).await.status, VmStatus::Success(_)),
+        !matches!(w.call(v2r_addr, relayer_tag(v2r_addr, b"q-7327-66"), pl_ov_q).await.status, VmStatus::Success(_)),
         "Minor #3: V2Router.quote must revert cleanly on >u128 r*b overflow"
     );
 
@@ -7333,7 +7348,7 @@ contract ReentrantInitHook is IHooks {
     pl_ov_out.extend_from_slice(&big_2e40);
     pl_ov_out.extend_from_slice(&big_1e40);
     assert!(
-        !matches!(w.call(v2r_addr, [0u8; 32], pl_ov_out).await.status, VmStatus::Success(_)),
+        !matches!(w.call(v2r_addr, relayer_tag(v2r_addr, b"q-7336-67"), pl_ov_out).await.status, VmStatus::Success(_)),
         "Minor #3: V2Router.getAmountOut must revert cleanly on >u128 overflow"
     );
 
@@ -7344,7 +7359,7 @@ contract ReentrantInitHook is IHooks {
     pl_ov_fee.extend_from_slice(&u256_le(1));
     pl_ov_fee.extend_from_slice(&u256_le(1));
     assert!(
-        !matches!(w.call(v2r_addr, [0u8; 32], pl_ov_fee).await.status, VmStatus::Success(_)),
+        !matches!(w.call(v2r_addr, relayer_tag(v2r_addr, b"q-7347-68"), pl_ov_fee).await.status, VmStatus::Success(_)),
         "Minor #3: V2Router.getAmountOut must revert cleanly on amountIn*997 overflow"
     );
 }
@@ -7688,18 +7703,18 @@ contract ReentCallbackFRC20 {
         let p_b = Address(w_alt.call_ok(v2f_addr, alice_v2f, pl_cp).await.try_into().unwrap());
         assert_eq!(p_a, p_b);
 
-        let ds_pair_a = w.call_ok(p_a, [0u8; 32], Vec::from(fip4_selector("domainSeparator()"))).await;
-        let ds_pair_b = w_alt.call_ok(p_b, [0u8; 32], Vec::from(fip4_selector("domainSeparator()"))).await;
+        let ds_pair_a = w.call_ok(p_a, relayer_tag(p_a, b"q-7691-69"), Vec::from(fip4_selector("domainSeparator()"))).await;
+        let ds_pair_b = w_alt.call_ok(p_b, relayer_tag(p_b, b"q-7692-70"), Vec::from(fip4_selector("domainSeparator()"))).await;
         assert_ne!(ds_pair_a, ds_pair_b, "SWAP-003: V2Pair domainSeparator MUST depend on genesisHash");
-        assert_eq!(w.call_ok(v2f_addr, [0u8; 32], Vec::from(fip4_selector("genesisHash()"))).await, genesis);
-        assert_eq!(w_alt.call_ok(v2f_addr, [0u8; 32], Vec::from(fip4_selector("genesisHash()"))).await, genesis_b);
+        assert_eq!(w.call_ok(v2f_addr, relayer_tag(v2f_addr, b"q-7694-71"), Vec::from(fip4_selector("genesisHash()"))).await, genesis);
+        assert_eq!(w_alt.call_ok(v2f_addr, relayer_tag(v2f_addr, b"q-7695-72"), Vec::from(fip4_selector("genesisHash()"))).await, genesis_b);
 
-        let ds_v3pm_a = w.call_ok(v3pm_addr, [0u8; 32], Vec::from(fip4_selector("domainSeparator()"))).await;
-        let ds_v3pm_b = w_alt.call_ok(v3pm_addr, [0u8; 32], Vec::from(fip4_selector("domainSeparator()"))).await;
+        let ds_v3pm_a = w.call_ok(v3pm_addr, relayer_tag(v3pm_addr, b"q-7697-73"), Vec::from(fip4_selector("domainSeparator()"))).await;
+        let ds_v3pm_b = w_alt.call_ok(v3pm_addr, relayer_tag(v3pm_addr, b"q-7698-74"), Vec::from(fip4_selector("domainSeparator()"))).await;
         assert_ne!(ds_v3pm_a, ds_v3pm_b, "SWAP-003: V3PM domainSeparator MUST depend on genesisHash");
 
-        let ds_v4r_a = w.call_ok(v4r_addr, [0u8; 32], Vec::from(fip4_selector("domainSeparator()"))).await;
-        let ds_v4r_b = w_alt.call_ok(v4r_addr, [0u8; 32], Vec::from(fip4_selector("domainSeparator()"))).await;
+        let ds_v4r_a = w.call_ok(v4r_addr, relayer_tag(v4r_addr, b"q-7701-75"), Vec::from(fip4_selector("domainSeparator()"))).await;
+        let ds_v4r_b = w_alt.call_ok(v4r_addr, relayer_tag(v4r_addr, b"q-7702-76"), Vec::from(fip4_selector("domainSeparator()"))).await;
         assert_ne!(ds_v4r_a, ds_v4r_b, "SWAP-003: V4Router domainSeparator MUST depend on genesisHash");
     }
 
@@ -7710,7 +7725,7 @@ contract ReentCallbackFRC20 {
         let mut pl_gp = Vec::from(fip4_selector("getPair(tag32,tag32)"));
         pl_gp.extend_from_slice(tok_a.as_bytes());
         pl_gp.extend_from_slice(tok_b.as_bytes());
-        Address(w.call_ok(v2f_addr, [0u8; 32], pl_gp).await.try_into().unwrap())
+        Address(w.call_ok(v2f_addr, relayer_tag(v2f_addr, b"q-7713-77"), pl_gp).await.try_into().unwrap())
     };
     let alice_pair = scoped_tag(&alice_sk_raw, p_v2_ab);
     let ih_init_ab = intent_v2_mint(alice_pair, alice_pair);
@@ -7799,7 +7814,7 @@ contract ReentCallbackFRC20 {
         push_l2_proof(&mut pl, &proof);
         assert_eq!(read_u128_le(&w.call_ok(p_v2_ab, relayer_tag(p_v2_ab, b"smlp"), pl).await), 50_000);
 
-        let res_b = w.call_ok(p_v2_ab, [0u8; 32], Vec::from(fip4_selector("getReserves()"))).await;
+        let res_b = w.call_ok(p_v2_ab, relayer_tag(p_v2_ab, b"q-7802-78"), Vec::from(fip4_selector("getReserves()"))).await;
         assert_eq!(read_u128_le(&res_b[0..16]), 150_000, "SWAP-007: reserve0 MUST be 150_000 (not 300_000)");
         assert_eq!(read_u128_le(&res_b[16..32]), 150_000);
 
@@ -7807,7 +7822,7 @@ contract ReentCallbackFRC20 {
         pl_ca.extend_from_slice(p_v2_ab.as_bytes());
         pl_ca.extend_from_slice(tok_a.as_bytes());
         pl_ca.extend_from_slice(&ref0);
-        assert_eq!(read_u128_le(&w.call_ok(vault_addr, [0u8; 32], pl_ca).await), 150_000, "SWAP-007: excess 150_000 MUST go to refundClaim0");
+        assert_eq!(read_u128_le(&w.call_ok(vault_addr, relayer_tag(vault_addr, b"q-7810-79"), pl_ca).await), 150_000, "SWAP-007: excess 150_000 MUST go to refundClaim0");
     }
 
     // -------------------------------------------------------------------------
@@ -8189,7 +8204,7 @@ contract ReentCallbackFRC20 {
         );
 
         // EOA LP removal requires push (`pair.transferAndCall`), direct call without LP credit reverts:
-        let lp_bal = read_u256_u128(&w.call_ok(p_v2_ab, [0u8; 32], {
+        let lp_bal = read_u256_u128(&w.call_ok(p_v2_ab, relayer_tag(p_v2_ab, b"q-8192-80"), {
             let mut p = Vec::from(fip4_selector("balanceOf(tag32)"));
             p.extend_from_slice(&alice_pair);
             p
@@ -8265,25 +8280,25 @@ contract ReentCallbackFRC20 {
         pl_cb.extend_from_slice(helper_addr.as_bytes());
         pl_cb.extend_from_slice(tok_b.as_bytes());
         pl_cb.extend_from_slice(&shared_claim);
-        assert_eq!(read_u128_le(&w.call_ok(vault_addr, [0u8; 32], pl_cb).await), 1);
+        assert_eq!(read_u128_le(&w.call_ok(vault_addr, relayer_tag(vault_addr, b"q-8268-81"), pl_cb).await), 1);
 
         let mut pl_ca = Vec::from(fip4_selector("claimAmount(tag32,tag32,bytes32)"));
         pl_ca.extend_from_slice(helper_addr.as_bytes());
         pl_ca.extend_from_slice(tok_a.as_bytes());
         pl_ca.extend_from_slice(&shared_claim);
-        assert_eq!(read_u128_le(&w.call_ok(vault_addr, [0u8; 32], pl_ca).await), 500);
+        assert_eq!(read_u128_le(&w.call_ok(vault_addr, relayer_tag(vault_addr, b"q-8274-82"), pl_ca).await), 500);
 
         let mut pl_ass_b = Vec::from(fip4_selector("claimAsset(tag32,tag32,bytes32)"));
         pl_ass_b.extend_from_slice(helper_addr.as_bytes());
         pl_ass_b.extend_from_slice(tok_b.as_bytes());
         pl_ass_b.extend_from_slice(&shared_claim);
-        assert_eq!(w.call_ok(vault_addr, [0u8; 32], pl_ass_b).await, tok_b.as_bytes());
+        assert_eq!(w.call_ok(vault_addr, relayer_tag(vault_addr, b"q-8280-83"), pl_ass_b).await, tok_b.as_bytes());
 
         let mut pl_ass_a = Vec::from(fip4_selector("claimAsset(tag32,tag32,bytes32)"));
         pl_ass_a.extend_from_slice(helper_addr.as_bytes());
         pl_ass_a.extend_from_slice(tok_a.as_bytes());
         pl_ass_a.extend_from_slice(&shared_claim);
-        assert_eq!(w.call_ok(vault_addr, [0u8; 32], pl_ass_a).await, tok_a.as_bytes());
+        assert_eq!(w.call_ok(vault_addr, relayer_tag(vault_addr, b"q-8286-84"), pl_ass_a).await, tok_a.as_bytes());
     }
 
     // -------------------------------------------------------------------------
@@ -8516,4 +8531,246 @@ contract ReentCallbackFRC20 {
         let pl_wf_ok = make_sp_payload(wfort_addr, &wfort_c, salted_wf, salted_wf, Some(rand_salt), b"t16-wf-sp-nonce", 164);
         assert_eq!(w.call_ok(wfort_addr, relayer_tag(wfort_addr, b"t16-wf-sp"), pl_wf_ok).await, vec![1u8]);
     }
+}
+
+#[tokio::test]
+async fn test_17_swap_001_dynamic_fee_hook_min_activity_threshold_and_anti_pegging() {
+    let mut w = World::new();
+    let frc20_c = compile_contract("contracts/tokens/ScopedPermitFRC20.for");
+    let vault_c = compile_contract("contracts/core/ShieldedAssetVault.for");
+    let math_c = compile_contract("contracts/v4/FortSwapMathEngine.for");
+    let v4pm_c = compile_contract("contracts/v4/FortSwapV4PoolManager.for");
+    let v4r_c = compile_contract("contracts/v4/FortSwapV4Router.for");
+    let hook_c = compile_contract("contracts/v4/hooks/ShieldedDynamicFeeHook.for");
+
+    let tok_a = Address([0xA1; 32]);
+    let tok_b = Address([0xA2; 32]);
+    let vault_addr = Address([0xA3; 32]);
+    let math_addr = Address([0xA4; 32]);
+    let v4pm_addr = Address([0xA5; 32]);
+    let hook_addr = Address([0xA6; 32]);
+    let v4r_addr = Address([0xA7; 32]);
+
+    let alice_sk_raw = sha3_256(b"t17-swap001-alice-sk");
+    let bob_sk_raw = sha3_256(b"t17-swap001-bob-sk");
+    let alice_a = scoped_tag(&alice_sk_raw, tok_a);
+    let alice_b = scoped_tag(&alice_sk_raw, tok_b);
+    let alice_hook = scoped_tag(&alice_sk_raw, hook_addr);
+    let bob_hook = scoped_tag(&bob_sk_raw, hook_addr);
+    let alice_v4r = scoped_tag(&alice_sk_raw, v4r_addr);
+    let genesis = test_genesis();
+
+    for (tok, name, sym, owner) in [
+        (tok_a, "Wrapped FORT", "WFORT", alice_a),
+        (tok_b, "Shielded USD", "sUSD", alice_b),
+    ] {
+        let mut init = Vec::new();
+        push_fip4_bytes(&mut init, name.as_bytes());
+        push_fip4_bytes(&mut init, sym.as_bytes());
+        init.push(18u8);
+        push_fip4_bytes(&mut init, b"https://fortitude.grexie.com/tok.svg");
+        init.extend_from_slice(&u256_le(1_000_000_000_000u128));
+        init.extend_from_slice(&owner);
+        init.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
+        init.extend_from_slice(&genesis);
+        w.deploy(tok, &frc20_c, owner, init).await;
+    }
+
+    let mut init_v = Vec::new();
+    init_v.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
+    init_v.extend_from_slice(&genesis);
+    w.deploy(vault_addr, &vault_c, deployer_tag(vault_addr, b"t17-v"), init_v).await;
+    w.deploy(math_addr, &math_c, deployer_tag(math_addr, b"t17-m"), Vec::new()).await;
+
+    let mut init_pm = Vec::new();
+    init_pm.extend_from_slice(vault_addr.as_bytes());
+    init_pm.extend_from_slice(math_addr.as_bytes());
+    w.deploy(v4pm_addr, &v4pm_c, deployer_tag(v4pm_addr, b"t17-pm"), init_pm).await;
+
+    // Deploy ShieldedDynamicFeeHook owned by `alice_hook`: baseFee=500, surcharge=1000, maxFee=3500
+    let mut init_h = Vec::new();
+    init_h.extend_from_slice(v4pm_addr.as_bytes());
+    init_h.extend_from_slice(&500u32.to_le_bytes());
+    init_h.extend_from_slice(&1000u32.to_le_bytes());
+    init_h.extend_from_slice(&3500u32.to_le_bytes());
+    w.deploy(hook_addr, &hook_c, alice_hook, init_h).await;
+
+    let mut init_r4 = Vec::new();
+    init_r4.extend_from_slice(v4pm_addr.as_bytes());
+    init_r4.extend_from_slice(vault_addr.as_bytes());
+    init_r4.extend_from_slice(&TEST_CHAIN_ID.to_le_bytes());
+    init_r4.extend_from_slice(&genesis);
+    w.deploy(v4r_addr, &v4r_c, deployer_tag(v4r_addr, b"t17-v4r"), init_r4).await;
+
+    // Initialize V4 pool with dynamic fee hook
+    let mut pl_i = Vec::from(fip4_selector("initialize(tag32,tag32,u32,i32,tag32,uint256)"));
+    pl_i.extend_from_slice(tok_a.as_bytes());
+    pl_i.extend_from_slice(tok_b.as_bytes());
+    pl_i.extend_from_slice(&0x800000u32.to_le_bytes());
+    pl_i.extend_from_slice(&60i32.to_le_bytes());
+    pl_i.extend_from_slice(hook_addr.as_bytes());
+    pl_i.extend_from_slice(&u256_le(1u128 << 96));
+    let pid: [u8; 32] = w.call_ok(v4pm_addr, relayer_tag(v4pm_addr, b"t17-init"), pl_i).await[0..32].try_into().unwrap();
+
+    // 1. Before liquidity is added (L == 0), effectiveMinActivitySwapAmount MUST default to 1e15 (non-dust).
+    let mut pl_eff = Vec::from(fip4_selector("effectiveMinActivitySwapAmount(bytes32)"));
+    pl_eff.extend_from_slice(&pid);
+    let eff_zero_liq = read_u256_u128(&w.call_ok(hook_addr, relayer_tag(hook_addr, b"t17-eff0"), pl_eff.clone()).await);
+    assert_eq!(eff_zero_liq, 1_000_000_000_000_000u128, "SWAP-001: zero-liquidity fallback must be 1e15");
+
+    // 2. Add L = 5_000_000 active liquidity -> 10 bps floor = 5_000 atomic units.
+    let raw_salt = d_bytes(&d_hash(b"t17-salt"));
+    let eff_salt = sha3_256(&[alice_v4r.as_slice(), raw_salt.as_slice()].concat());
+    let dl = w.ts_ms + 600_000;
+    let c0 = d_bytes(&d_hash(b"t17-c0"));
+    let c1 = d_bytes(&d_hash(b"t17-c1"));
+    let ih_ml = intent_v4_mod_liq(pid, tok_a, tok_b, eff_salt, -600, 600, 5_000_000, c0, c1, b"");
+    for (tok, holder, lbl) in [(tok_a, alice_a, b"t17-m0"), (tok_b, alice_b, b"t17-m1")] {
+        let mut cb104 = Vec::with_capacity(104);
+        cb104.extend_from_slice(v4r_addr.as_bytes());
+        cb104.extend_from_slice(&ih_ml);
+        cb104.extend_from_slice(&d_bytes(&d_hash(lbl)));
+        cb104.extend_from_slice(&dl.to_le_bytes());
+        let mut pl = Vec::from(fip4_selector("transferAndCall(tag32,uint256,bytes)"));
+        pl.extend_from_slice(vault_addr.as_bytes());
+        pl.extend_from_slice(&u256_le(500_000));
+        push_fip4_bytes(&mut pl, &cb104);
+        w.call_ok(tok, holder, pl).await;
+    }
+    {
+        let mut pl = Vec::from(fip4_selector("modifyLiquidity(bytes32,tag32,tag32,bytes32,i32,i32,int128,bytes32,bytes32,bytes,u64)"));
+        pl.extend_from_slice(&pid);
+        pl.extend_from_slice(tok_a.as_bytes());
+        pl.extend_from_slice(tok_b.as_bytes());
+        pl.extend_from_slice(&raw_salt);
+        pl.extend_from_slice(&(-600i32).to_le_bytes());
+        pl.extend_from_slice(&600i32.to_le_bytes());
+        pl.extend_from_slice(&5_000_000i128.to_le_bytes());
+        pl.extend_from_slice(&c0);
+        pl.extend_from_slice(&c1);
+        push_fip4_bytes(&mut pl, b"");
+        pl.extend_from_slice(&dl.to_le_bytes());
+        w.call_ok(v4r_addr, alice_v4r, pl).await;
+    }
+    let eff_funded = read_u256_u128(&w.call_ok(hook_addr, relayer_tag(hook_addr, b"t17-eff1"), pl_eff.clone()).await);
+    assert_eq!(eff_funded, 5_000, "SWAP-001: active liquidity 5_000_000 => 10 bps floor = 5_000");
+
+    // 3. Execute 10 consecutive 100-wei spam swaps -> dynamic fee MUST stay at baseFee (500)!
+    let mut pl_cf = Vec::from(fip4_selector("currentFee(bytes32)"));
+    pl_cf.extend_from_slice(&pid);
+    let mut pl_act = Vec::from(fip4_selector("poolActivity(bytes32)"));
+    pl_act.extend_from_slice(&pid);
+    for i in 0..10u8 {
+        let lbl = format!("t17-spam100-{i}").into_bytes();
+        let fut_dl = w.ts_ms + 1_000 + 60_000;
+        let cl = d_bytes(&d_hash(&lbl));
+        let ih = intent_v4_swap_single(pid, tok_a, tok_b, true, 100, 0, 4295128740, cl, b"");
+        let mut cb104 = Vec::with_capacity(104);
+        cb104.extend_from_slice(v4r_addr.as_bytes());
+        cb104.extend_from_slice(&ih);
+        cb104.extend_from_slice(&d_bytes(&d_hash(&[lbl.as_slice(), b"-r"].concat())));
+        cb104.extend_from_slice(&fut_dl.to_le_bytes());
+        let mut pl = Vec::from(fip4_selector("transferAndCall(tag32,uint256,bytes)"));
+        pl.extend_from_slice(vault_addr.as_bytes());
+        pl.extend_from_slice(&u256_le(100));
+        push_fip4_bytes(&mut pl, &cb104);
+        w.call_ok(tok_a, alice_a, pl).await;
+
+        let mut pl_s = Vec::from(fip4_selector("swapSingleShielded(bytes32,tag32,tag32,bool,uint128,uint128,uint256,bytes32,bytes,u64)"));
+        pl_s.extend_from_slice(&pid);
+        pl_s.extend_from_slice(tok_a.as_bytes());
+        pl_s.extend_from_slice(tok_b.as_bytes());
+        pl_s.push(1u8);
+        pl_s.extend_from_slice(&100u128.to_le_bytes());
+        pl_s.extend_from_slice(&0u128.to_le_bytes());
+        pl_s.extend_from_slice(&u256_le(4295128740));
+        pl_s.extend_from_slice(&cl);
+        push_fip4_bytes(&mut pl_s, b"");
+        pl_s.extend_from_slice(&fut_dl.to_le_bytes());
+        w.call_ok(v4r_addr, alice_v4r, pl_s).await;
+    }
+    let fee_after_100wei = u32::from_le_bytes(w.call_ok(hook_addr, relayer_tag(hook_addr, b"t17-cf0"), pl_cf.clone()).await[..4].try_into().unwrap());
+    let act_after_100wei = u64::from_le_bytes(w.call_ok(hook_addr, relayer_tag(hook_addr, b"t17-act0"), pl_act.clone()).await[..8].try_into().unwrap());
+    assert_eq!(fee_after_100wei, 500, "SWAP-001: 100-wei spam swaps MUST NOT raise dynamic fee above baseFee");
+    assert_eq!(act_after_100wei, 0, "SWAP-001: 100-wei spam swaps MUST NOT increment poolActivity");
+
+    // 4. Non-owner MUST NOT be able to change per-pool threshold; owner can configure decimal-aware 1e15 floor!
+    let mut pl_set = Vec::from(fip4_selector("setPoolMinActivitySwapAmount(bytes32,uint256)"));
+    pl_set.extend_from_slice(&pid);
+    pl_set.extend_from_slice(&u256_le(1_000_000_000_000_000u128));
+    assert!(
+        !matches!(w.call(hook_addr, bob_hook, pl_set.clone()).await.status, VmStatus::Success(_)),
+        "SWAP-001: non-owner must not modify poolMinActivitySwapAmount"
+    );
+    w.call_ok(hook_addr, alice_hook, pl_set).await;
+    let eff_configured = read_u256_u128(&w.call_ok(hook_addr, relayer_tag(hook_addr, b"t17-eff2"), pl_eff.clone()).await);
+    assert_eq!(eff_configured, 1_000_000_000_000_000u128);
+
+    // With explicit 1e15 floor configured, even a 10_000-wei swap MUST NOT bump dynamic fee above baseFee!
+    {
+        let fut_dl = w.ts_ms + 1_000 + 60_000;
+        let cl = d_bytes(&d_hash(b"t17-below-1e15"));
+        let ih = intent_v4_swap_single(pid, tok_a, tok_b, true, 10_000, 0, 4295128740, cl, b"");
+        let mut cb104 = Vec::with_capacity(104);
+        cb104.extend_from_slice(v4r_addr.as_bytes());
+        cb104.extend_from_slice(&ih);
+        cb104.extend_from_slice(&d_bytes(&d_hash(b"t17-below-1e15-r")));
+        cb104.extend_from_slice(&fut_dl.to_le_bytes());
+        let mut pl = Vec::from(fip4_selector("transferAndCall(tag32,uint256,bytes)"));
+        pl.extend_from_slice(vault_addr.as_bytes());
+        pl.extend_from_slice(&u256_le(10_000));
+        push_fip4_bytes(&mut pl, &cb104);
+        w.call_ok(tok_a, alice_a, pl).await;
+
+        let mut pl_s = Vec::from(fip4_selector("swapSingleShielded(bytes32,tag32,tag32,bool,uint128,uint128,uint256,bytes32,bytes,u64)"));
+        pl_s.extend_from_slice(&pid);
+        pl_s.extend_from_slice(tok_a.as_bytes());
+        pl_s.extend_from_slice(tok_b.as_bytes());
+        pl_s.push(1u8);
+        pl_s.extend_from_slice(&10_000u128.to_le_bytes());
+        pl_s.extend_from_slice(&0u128.to_le_bytes());
+        pl_s.extend_from_slice(&u256_le(4295128740));
+        pl_s.extend_from_slice(&cl);
+        push_fip4_bytes(&mut pl_s, b"");
+        pl_s.extend_from_slice(&fut_dl.to_le_bytes());
+        w.call_ok(v4r_addr, alice_v4r, pl_s).await;
+    }
+    let fee_below_1e15 = u32::from_le_bytes(w.call_ok(hook_addr, relayer_tag(hook_addr, b"t17-cf1"), pl_cf.clone()).await[..4].try_into().unwrap());
+    assert_eq!(fee_below_1e15, 500, "SWAP-001: swap below configured 1e15 threshold MUST NOT raise dynamic fee");
+
+    // 5. Clearing explicit override back to 0 restores 10 bps floor (5_000), so a genuine 10_000 swap bumps fee to 1500!
+    let mut pl_clear = Vec::from(fip4_selector("setPoolMinActivitySwapAmount(bytes32,uint256)"));
+    pl_clear.extend_from_slice(&pid);
+    pl_clear.extend_from_slice(&u256_le(0));
+    w.call_ok(hook_addr, alice_hook, pl_clear).await;
+    {
+        let fut_dl = w.ts_ms + 1_000 + 60_000;
+        let cl = d_bytes(&d_hash(b"t17-real-swap"));
+        let ih = intent_v4_swap_single(pid, tok_a, tok_b, true, 10_000, 0, 4295128740, cl, b"");
+        let mut cb104 = Vec::with_capacity(104);
+        cb104.extend_from_slice(v4r_addr.as_bytes());
+        cb104.extend_from_slice(&ih);
+        cb104.extend_from_slice(&d_bytes(&d_hash(b"t17-real-swap-r")));
+        cb104.extend_from_slice(&fut_dl.to_le_bytes());
+        let mut pl = Vec::from(fip4_selector("transferAndCall(tag32,uint256,bytes)"));
+        pl.extend_from_slice(vault_addr.as_bytes());
+        pl.extend_from_slice(&u256_le(10_000));
+        push_fip4_bytes(&mut pl, &cb104);
+        w.call_ok(tok_a, alice_a, pl).await;
+
+        let mut pl_s = Vec::from(fip4_selector("swapSingleShielded(bytes32,tag32,tag32,bool,uint128,uint128,uint256,bytes32,bytes,u64)"));
+        pl_s.extend_from_slice(&pid);
+        pl_s.extend_from_slice(tok_a.as_bytes());
+        pl_s.extend_from_slice(tok_b.as_bytes());
+        pl_s.push(1u8);
+        pl_s.extend_from_slice(&10_000u128.to_le_bytes());
+        pl_s.extend_from_slice(&0u128.to_le_bytes());
+        pl_s.extend_from_slice(&u256_le(4295128740));
+        pl_s.extend_from_slice(&cl);
+        push_fip4_bytes(&mut pl_s, b"");
+        pl_s.extend_from_slice(&fut_dl.to_le_bytes());
+        w.call_ok(v4r_addr, alice_v4r, pl_s).await;
+    }
+    let fee_real = u32::from_le_bytes(w.call_ok(hook_addr, relayer_tag(hook_addr, b"t17-cf2"), pl_cf).await[..4].try_into().unwrap());
+    assert_eq!(fee_real, 1500, "SWAP-001: genuine swap >= 10 bps liquidity floor must raise dynamic fee");
 }

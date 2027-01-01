@@ -32,77 +32,77 @@ debug = false
 opt-level = 3
 debug = false
 debug-assertions = false
-overflow-checks = false
+overflow-checks = true
 [profile.dev.package.p3-poseidon2]
 opt-level = 3
 debug = false
 debug-assertions = false
-overflow-checks = false
+overflow-checks = true
 [profile.dev.package.p3-field]
 opt-level = 3
 debug = false
 debug-assertions = false
-overflow-checks = false
+overflow-checks = true
 [profile.dev.package.p3-dft]
 opt-level = 3
 debug = false
 debug-assertions = false
-overflow-checks = false
+overflow-checks = true
 [profile.dev.package.p3-fri]
 opt-level = 3
 debug = false
 debug-assertions = false
-overflow-checks = false
+overflow-checks = true
 [profile.dev.package.p3-merkle-tree]
 opt-level = 3
 debug = false
 debug-assertions = false
-overflow-checks = false
+overflow-checks = true
 [profile.dev.package.p3-matrix]
 opt-level = 3
 debug = false
 debug-assertions = false
-overflow-checks = false
+overflow-checks = true
 [profile.dev.package.p3-uni-stark]
 opt-level = 3
 debug = false
 debug-assertions = false
-overflow-checks = false
+overflow-checks = true
 [profile.dev.package.p3-batch-stark]
 opt-level = 3
 debug = false
 debug-assertions = false
-overflow-checks = false
+overflow-checks = true
 [profile.dev.package.p3-circuit]
 opt-level = 3
 debug = false
 debug-assertions = false
-overflow-checks = false
+overflow-checks = true
 [profile.dev.package.p3-circuit-prover]
 opt-level = 3
 debug = false
 debug-assertions = false
-overflow-checks = false
+overflow-checks = true
 [profile.dev.package.p3-poseidon2-circuit-air]
 opt-level = 3
 debug = false
 debug-assertions = false
-overflow-checks = false
+overflow-checks = true
 [profile.dev.package.p3-recursion]
 opt-level = 0
 debug = false
 debug-assertions = false
-overflow-checks = false
+overflow-checks = true
 [profile.dev.package.p3-symmetric]
 opt-level = 3
 debug = false
 debug-assertions = false
-overflow-checks = false
+overflow-checks = true
 [profile.dev.package.p3-blake3]
 opt-level = 3
 debug = false
 debug-assertions = false
-overflow-checks = false
+overflow-checks = true
 
 [profile.release.package.p3-recursion]
 opt-level = 0
