@@ -1,5 +1,5 @@
 {
-  "status": "live",
+  "status": "historical-archived",
   "version": "v0.9.1",
   "compiler": "forc 0.9.1",
   "protocol_version": 17,

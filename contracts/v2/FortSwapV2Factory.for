@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma forlica ^0.8.0;
+pragma forlica ^0.9.0;
 
 import "../interfaces/IFRC165.for";
 import "../interfaces/IFortSwapV2.for";
@@ -7,24 +7,24 @@ import "../interfaces/IFortSwapV2.for";
 /// @title FortSwapV2Factory — Permissionless FORTCLN1 Factory for Shielded Uniswap V2 Pairs
 /// @notice Clones `FortSwapV2Pair` for ANY ordered (FRC-20 / WFORT / FRC-34) token pair
 ///         using Fortitude Protocol V12 `cloneContract` (zero bytecode re-upload, creator-only 0x00000000 init).
-///         Native FORT pairs MUST use immutable `WFORT` (raw `tag32(0)` is rejected).
+///         Native FORT pairs MUST use immutable `WFORT` (raw `address(0)` is rejected).
 contract FortSwapV2Factory is IFortSwapV2Factory, IFRC165 {
-    tag32 public feeTo;
-    tag32 public feeToSetter;
-    tag32 public vault;
-    tag32 public pairImplementation;
+    address public feeTo;
+    tag40 public feeToSetter;
+    address public vault;
+    address public pairImplementation;
     uint64 public chainId;
     bytes32 public genesisHash;
 
-    mapping(tag32 => mapping(tag32 => tag32)) public getPair;
-    tag32[] public allPairs;
+    mapping(address => mapping(address => address)) public getPair;
+    address[] public allPairs;
 
-    event PairCreated(tag32 indexed token0, tag32 indexed token1, tag32 pair, uint64 pairCount);
+    event PairCreated(address indexed token0, address indexed token1, address pair, uint64 pairCount);
 
-    constructor(tag32 _feeToSetter, tag32 _vault, tag32 _pairImplementation, uint64 _chainId, bytes32 _genesisHash) {
-        require(_feeToSetter != tag32(0), "V2F: zero setter");
-        require(_vault != tag32(0), "V2F: zero vault");
-        require(_pairImplementation != tag32(0), "V2F: zero impl");
+    constructor(tag40 _feeToSetter, address _vault, address _pairImplementation, uint64 _chainId, bytes32 _genesisHash) {
+        require(_feeToSetter != tag40(0), "V2F: zero setter");
+        require(_vault != address(0), "V2F: zero vault");
+        require(_pairImplementation != address(0), "V2F: zero impl");
         require(_chainId > 0, "V2F: zero chainId");
         require(_genesisHash != bytes32(0), "V2F: zero genesisHash");
         feeToSetter = _feeToSetter;
@@ -38,10 +38,10 @@ contract FortSwapV2Factory is IFortSwapV2Factory, IFRC165 {
         return uint64(allPairs.length);
     }
 
-    function createPair(tag32 tokenA, tag32 tokenB) external returns (tag32 pair) {
+    function createPair(address tokenA, address tokenB) external returns (address pair) {
         require(tokenA != tokenB, "V2F: IDENTICAL_ADDRESSES");
-        tag32 t0;
-        tag32 t1;
+        address t0;
+        address t1;
         if (uint256(tokenA) < uint256(tokenB)) {
             t0 = tokenA;
             t1 = tokenB;
@@ -49,8 +49,8 @@ contract FortSwapV2Factory is IFortSwapV2Factory, IFRC165 {
             t0 = tokenB;
             t1 = tokenA;
         }
-        require(t0 != tag32(0) && t1 != tag32(0), "V2F: USE_WFORT_FOR_NATIVE");
-        require(getPair[t0][t1] == tag32(0), "V2F: PAIR_EXISTS");
+        require(t0 != address(0) && t1 != address(0), "V2F: USE_WFORT_FOR_NATIVE");
+        require(getPair[t0][t1] == address(0), "V2F: PAIR_EXISTS");
 
         bytes32 salt = sha3(abi.encode(t0, t1));
         bytes memory initPayload = bytes.concat(hex"00000000", abi.encode(vault, t0, t1, chainId, genesisHash));
@@ -62,9 +62,9 @@ contract FortSwapV2Factory is IFortSwapV2Factory, IFRC165 {
         emit PairCreated(t0, t1, pair, uint64(allPairs.length));
     }
 
-    function setFeeTo(tag32 _feeTo) external {
+    function setFeeTo(address _feeTo) external {
         require(msg.sender == feeToSetter, "V2F: FORBIDDEN");
-        if (_feeTo != tag32(0)) {
+        if (_feeTo != address(0)) {
             bool optedIn = false;
             try IFortSwapV2FeeReceiver(_feeTo).acceptsFortSwapV2Fee() returns (bool ok) {
                 optedIn = ok;
@@ -74,9 +74,9 @@ contract FortSwapV2Factory is IFortSwapV2Factory, IFRC165 {
         feeTo = _feeTo;
     }
 
-    function setFeeToSetter(tag32 _feeToSetter) external {
+    function setFeeToSetter(tag40 _feeToSetter) external {
         require(msg.sender == feeToSetter, "V2F: FORBIDDEN");
-        require(_feeToSetter != tag32(0), "V2F: zero setter");
+        require(_feeToSetter != tag40(0), "V2F: zero setter");
         feeToSetter = _feeToSetter;
     }
 }

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma forlica ^0.8.0;
+pragma forlica ^0.9.0;
 
 import "../interfaces/IFRC165.for";
 import "../interfaces/IFortSwapVault.for";
@@ -15,7 +15,7 @@ import "./FortSwapMathEngine.for";
 ///         3. Complete 10-point `IHooks` lifecycle with dynamic LP fee override (`DYNAMIC_FEE_FLAG = 0x800000`,
 ///            `OVERRIDE_FEE_FLAG = 0x400000`, fee units in millionths / pips strictly `< 1_000_000`).
 ///         4. Native ERC-6909 internal claims (`mintClaim` / `burnClaim`) PLUS `ShieldedAssetVault` integration
-///            for ANY FRC-20, immutable `WFORT` (raw `tag32(0)` rejected), and FRC-34 (`takeToShieldedClaim` / `takeToTokenClaim`).
+///            for ANY FRC-20, immutable `WFORT` (raw `address(0)` rejected), and FRC-34 (`takeToShieldedClaim` / `takeToTokenClaim`).
 contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
     uint256 private constant Q128 = 0x100000000000000000000000000000000;
     int32 private constant MIN_TICK = -887272;
@@ -39,11 +39,11 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
     uint16 private constant HOOK_AFTER_DONATE = 512;
 
     struct PoolState {
-        tag32 currency0;
-        tag32 currency1;
+        address currency0;
+        address currency1;
         uint32 fee;
         int32 tickSpacing;
-        tag32 hooks;
+        address hooks;
         uint16 hookFlags;
         uint256 sqrtPriceX96;
         int32 tick;
@@ -68,17 +68,17 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
         uint256 feeGrowthInside1LastX128;
     }
 
-    tag32 public vault;
-    tag32 public mathEngine;
+    address public vault;
+    address public mathEngine;
 
     /// Flash-accounting lock & active session state (cleared to 0 before `unlock` exits for V7 slot refunds).
     uint8 private lockUnlocked;
     uint32 private nonzeroDeltaCount;
-    tag32 private activeLocker;
-    tag32 private syncedCurrency;
+    tag40 private activeLocker;
+    address private syncedCurrency;
     uint128 private syncedBalance;
     uint8 private hasSynced;
-    mapping(tag32 => mapping(tag32 => int256)) private deltas;
+    mapping(tag40 => mapping(address => int256)) private deltas;
     mapping(bytes32 => uint8) private poolBusy;
 
     /// Singleton pool storage.
@@ -88,16 +88,16 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
     mapping(bytes32 => mapping(bytes32 => PositionInfo)) private poolPositions;
 
     /// ERC-6909 internal singleton claims (zero token transfers across swaps).
-    mapping(tag32 => mapping(tag32 => uint256)) public claimBalance;
+    mapping(tag40 => mapping(address => uint256)) public claimBalance;
 
-    event Initialize(bytes32 indexed poolId, tag32 indexed currency0, tag32 indexed currency1, uint32 fee, int32 tickSpacing, tag32 hooks, uint256 sqrtPriceX96, int32 tick);
-    event ModifyLiquidity(bytes32 indexed poolId, tag32 indexed sender, int32 tickLower, int32 tickUpper, int128 liquidityDelta, bytes32 salt);
-    event Swap(bytes32 indexed poolId, tag32 indexed sender, int256 delta0, int256 delta1, uint256 sqrtPriceX96, uint128 liquidity, int32 tick, uint32 fee);
-    event Donate(bytes32 indexed poolId, tag32 indexed sender, uint256 amount0, uint256 amount1);
+    event Initialize(bytes32 indexed poolId, address indexed currency0, address indexed currency1, uint32 fee, int32 tickSpacing, address hooks, uint256 sqrtPriceX96, int32 tick);
+    event ModifyLiquidity(bytes32 indexed poolId, tag40 indexed sender, int32 tickLower, int32 tickUpper, int128 liquidityDelta, bytes32 salt);
+    event Swap(bytes32 indexed poolId, tag40 indexed sender, int256 delta0, int256 delta1, uint256 sqrtPriceX96, uint128 liquidity, int32 tick, uint32 fee);
+    event Donate(bytes32 indexed poolId, tag40 indexed sender, uint256 amount0, uint256 amount1);
 
-    constructor(tag32 _vault, tag32 _mathEngine) {
-        require(_vault != tag32(0), "V4: zero vault");
-        require(_mathEngine != tag32(0), "V4: zero math");
+    constructor(address _vault, address _mathEngine) {
+        require(_vault != address(0), "V4: zero vault");
+        require(_mathEngine != address(0), "V4: zero math");
         vault = _vault;
         mathEngine = _mathEngine;
         lockUnlocked = 0;
@@ -113,7 +113,7 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
         _;
     }
 
-    function computePoolId(tag32 currency0, tag32 currency1, uint32 fee, int32 tickSpacing, tag32 hooks)
+    function computePoolId(address currency0, address currency1, uint32 fee, int32 tickSpacing, address hooks)
         public
         pure
         returns (bytes32)
@@ -133,15 +133,15 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
         return pools[poolId].liquidity;
     }
 
-    function getPoolCurrencies(bytes32 poolId) external view returns (tag32 currency0, tag32 currency1, tag32 hooks) {
+    function getPoolCurrencies(bytes32 poolId) external view returns (address currency0, address currency1, address hooks) {
         return (pools[poolId].currency0, pools[poolId].currency1, pools[poolId].hooks);
     }
 
-    function currencyDelta(tag32 currency) external view returns (int256) {
+    function currencyDelta(address currency) external view returns (int256) {
         return deltas[activeLocker][currency];
     }
 
-    function currencyDeltaOf(tag32 owner, tag32 currency) external view returns (int256) {
+    function currencyDeltaOf(tag40 owner, address currency) external view returns (int256) {
         return deltas[owner][currency];
     }
 
@@ -157,7 +157,7 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
     /// @notice Updates `owner`'s isolated flash-accounting delta for `currency` and tracks `nonzeroDeltaCount`.
     ///         Positive delta means `owner` is OWED `currency` by PoolManager (`take` / `mintClaim`).
     ///         Negative delta means `owner` OWES `currency` to PoolManager (`settle` / `burnClaim`).
-    function _accountDelta(tag32 owner, tag32 currency, int256 delta) internal {
+    function _accountDelta(tag40 owner, address currency, int256 delta) internal {
         if (delta == 0) {
             return;
         }
@@ -204,16 +204,16 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
 
     /// @notice Initializes a new pool inside the singleton PoolManager and invokes before/afterInitialize hooks.
     ///         `fee` is denominated in millionths (pips, strictly `< 1_000_000`) unless `DYNAMIC_FEE_FLAG` is set.
-    ///         Native FORT pairs MUST use immutable `WFORT` (raw `tag32(0)` is rejected).
+    ///         Native FORT pairs MUST use immutable `WFORT` (raw `address(0)` is rejected).
     function initialize(
-        tag32 currency0,
-        tag32 currency1,
+        address currency0,
+        address currency1,
         uint32 fee,
         int32 tickSpacing,
-        tag32 hooks,
+        address hooks,
         uint256 sqrtPriceX96
     ) external returns (bytes32 poolId, int32 tick) {
-        require(currency0 != tag32(0) && currency1 != tag32(0), "V4: USE_WFORT_FOR_NATIVE");
+        require(currency0 != address(0) && currency1 != address(0), "V4: USE_WFORT_FOR_NATIVE");
         require(uint256(currency0) < uint256(currency1), "V4: CurrenciesOutOfOrder");
         require(tickSpacing > 0 && tickSpacing <= 32767, "V4: TickSpacing");
         bool isDynamic = (fee & DYNAMIC_FEE_FLAG) != 0;
@@ -226,10 +226,10 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
         require(pools[poolId].sqrtPriceX96 == 0, "V4: PoolAlreadyInitialized");
 
         uint16 hookFlags = 0;
-        if (hooks != tag32(0)) {
+        if (hooks != address(0)) {
             hookFlags = IHooks(hooks).getHookPermissions();
             if ((hookFlags & HOOK_BEFORE_INIT) != 0) {
-                bytes4 selBI = IHooks(hooks).beforeInitialize(msg.sender, poolId, sqrtPriceX96);
+                bytes4 selBI = IHooks(hooks).beforeInitialize(bytes40(msg.sender), poolId, sqrtPriceX96);
                 require(selBI == IHooks.beforeInitialize.selector, "V4: bad beforeInit hook");
             }
         }
@@ -252,15 +252,15 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
             feeGrowthGlobal1X128: 0
         });
 
-        if (hooks != tag32(0) && (hookFlags & HOOK_AFTER_INIT) != 0) {
-            bytes4 selAI = IHooks(hooks).afterInitialize(msg.sender, poolId, sqrtPriceX96, tick);
+        if (hooks != address(0) && (hookFlags & HOOK_AFTER_INIT) != 0) {
+            bytes4 selAI = IHooks(hooks).afterInitialize(bytes40(msg.sender), poolId, sqrtPriceX96, tick);
             require(selAI == IHooks.afterInitialize.selector, "V4: bad afterInit hook");
         }
 
         emit Initialize(poolId, currency0, currency1, fee, tickSpacing, hooks, sqrtPriceX96, tick);
     }
 
-    /// @notice Opens a flash-accounting session, invokes `IUnlockCallback(msg.sender).unlockCallback(data)`,
+    /// @notice Opens a flash-accounting session, invokes `IUnlockCallback(address(msg.sender)).unlockCallback(data)`,
     ///         clears transient sync state, and reverts atomically unless EVERY touched delta nets to exact 0.
     function unlock(bytes memory data) external returns (bytes memory result) {
         require(lockUnlocked == 0, "V4: AlreadyUnlocked");
@@ -268,16 +268,16 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
         activeLocker = msg.sender;
         nonzeroDeltaCount = 0;
         hasSynced = 0;
-        syncedCurrency = tag32(0);
+        syncedCurrency = address(0);
         syncedBalance = 0;
 
-        result = IUnlockCallback(msg.sender).unlockCallback(data);
+        result = IUnlockCallback(address(msg.sender)).unlockCallback(data);
 
         require(nonzeroDeltaCount == 0, "V4: CurrencyNotSettled");
         hasSynced = 0;
-        syncedCurrency = tag32(0);
+        syncedCurrency = address(0);
         syncedBalance = 0;
-        activeLocker = tag32(0);
+        activeLocker = tag40(0);
         lockUnlocked = 0;
     }
 
@@ -439,7 +439,7 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
 
     function _updatePosFees(
         bytes32 poolId,
-        tag32 owner,
+        tag40 owner,
         bytes32 positionSalt,
         int32 tickLower,
         int32 tickUpper,
@@ -447,7 +447,7 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
         uint256 inside0,
         uint256 inside1
     ) internal returns (uint256 fees0, uint256 fees1) {
-        bytes32 posKey = sha3(abi.encode(owner, positionSalt, tickLower, tickUpper));
+        bytes32 posKey = sha3(abi.encode(bytes32(owner), positionSalt, tickLower, tickUpper));
         PositionInfo memory pos = poolPositions[poolId][posKey];
         if (pos.liquidity > 0) {
             uint256 df0;
@@ -481,14 +481,14 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
         require(tickLower < tickUpper && tickLower >= MIN_TICK && tickUpper <= MAX_TICK, "V4: ticks");
         require(tickLower % preSpacing == 0 && tickUpper % preSpacing == 0, "V4: spacing");
 
-        tag32 preHooks = pools[poolId].hooks;
+        address preHooks = pools[poolId].hooks;
         uint16 preFlags = pools[poolId].hookFlags;
-        if (preHooks != tag32(0)) {
+        if (preHooks != address(0)) {
             if (liquidityDelta > 0 && (preFlags & HOOK_BEFORE_ADD_LIQ) != 0) {
-                bytes4 sBA = IHooks(preHooks).beforeAddLiquidity(msg.sender, poolId, tickLower, tickUpper, liquidityDelta, hookData);
+                bytes4 sBA = IHooks(preHooks).beforeAddLiquidity(bytes40(msg.sender), poolId, tickLower, tickUpper, liquidityDelta, hookData);
                 require(sBA == IHooks.beforeAddLiquidity.selector, "V4: bad beforeAddLiq");
             } else if (liquidityDelta < 0 && (preFlags & HOOK_BEFORE_REM_LIQ) != 0) {
-                bytes4 sBR = IHooks(preHooks).beforeRemoveLiquidity(msg.sender, poolId, tickLower, tickUpper, liquidityDelta, hookData);
+                bytes4 sBR = IHooks(preHooks).beforeRemoveLiquidity(bytes40(msg.sender), poolId, tickLower, tickUpper, liquidityDelta, hookData);
                 require(sBR == IHooks.beforeRemoveLiquidity.selector, "V4: bad beforeRemLiq");
             }
         }
@@ -526,12 +526,12 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
         _accountDelta(msg.sender, p.currency0, delta0);
         _accountDelta(msg.sender, p.currency1, delta1);
 
-        if (p.hooks != tag32(0)) {
+        if (p.hooks != address(0)) {
             if (liquidityDelta > 0 && (p.hookFlags & HOOK_AFTER_ADD_LIQ) != 0) {
-                bytes4 sAA = IHooks(p.hooks).afterAddLiquidity(msg.sender, poolId, tickLower, tickUpper, liquidityDelta, delta0, delta1, hookData);
+                bytes4 sAA = IHooks(p.hooks).afterAddLiquidity(bytes40(msg.sender), poolId, tickLower, tickUpper, liquidityDelta, delta0, delta1, hookData);
                 require(sAA == IHooks.afterAddLiquidity.selector, "V4: bad afterAddLiq");
             } else if (liquidityDelta < 0 && (p.hookFlags & HOOK_AFTER_REM_LIQ) != 0) {
-                bytes4 sAR = IHooks(p.hooks).afterRemoveLiquidity(msg.sender, poolId, tickLower, tickUpper, liquidityDelta, delta0, delta1, hookData);
+                bytes4 sAR = IHooks(p.hooks).afterRemoveLiquidity(bytes40(msg.sender), poolId, tickLower, tickUpper, liquidityDelta, delta0, delta1, hookData);
                 require(sAR == IHooks.afterRemoveLiquidity.selector, "V4: bad afterRemLiq");
             }
         }
@@ -558,12 +558,12 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
         require(pools[poolId].sqrtPriceX96 != 0, "V4: PoolNotInitialized");
 
         uint32 swapFee = pools[poolId].lpFee;
-        tag32 preHooksS = pools[poolId].hooks;
+        address preHooksS = pools[poolId].hooks;
         uint16 preFlagsS = pools[poolId].hookFlags;
         uint32 preFeeS = pools[poolId].fee;
-        if (preHooksS != tag32(0) && (preFlagsS & HOOK_BEFORE_SWAP) != 0) {
+        if (preHooksS != address(0) && (preFlagsS & HOOK_BEFORE_SWAP) != 0) {
             (bytes4 selBS, uint32 feeOverride) = IHooks(preHooksS).beforeSwap(
-                msg.sender,
+                bytes40(msg.sender),
                 poolId,
                 zeroForOne,
                 amountSpecified,
@@ -667,8 +667,8 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
         _accountDelta(msg.sender, p.currency0, delta0);
         _accountDelta(msg.sender, p.currency1, delta1);
 
-        if (p.hooks != tag32(0) && (p.hookFlags & HOOK_AFTER_SWAP) != 0) {
-            bytes4 selAS = IHooks(p.hooks).afterSwap(msg.sender, poolId, zeroForOne, amountSpecified, delta0, delta1, hookData);
+        if (p.hooks != address(0) && (p.hookFlags & HOOK_AFTER_SWAP) != 0) {
+            bytes4 selAS = IHooks(p.hooks).afterSwap(bytes40(msg.sender), poolId, zeroForOne, amountSpecified, delta0, delta1, hookData);
             require(selAS == IHooks.afterSwap.selector, "V4: bad afterSwap");
         }
 
@@ -686,10 +686,10 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
         require(pools[poolId].sqrtPriceX96 != 0, "V4: PoolNotInitialized");
         require(pools[poolId].liquidity > 0, "V4: NoLiquidityToReceiveFees");
 
-        tag32 preHooksD = pools[poolId].hooks;
+        address preHooksD = pools[poolId].hooks;
         uint16 preFlagsD = pools[poolId].hookFlags;
-        if (preHooksD != tag32(0) && (preFlagsD & HOOK_BEFORE_DONATE) != 0) {
-            bytes4 sBD = IHooks(preHooksD).beforeDonate(msg.sender, poolId, amount0, amount1, hookData);
+        if (preHooksD != address(0) && (preFlagsD & HOOK_BEFORE_DONATE) != 0) {
+            bytes4 sBD = IHooks(preHooksD).beforeDonate(bytes40(msg.sender), poolId, amount0, amount1, hookData);
             require(sBD == IHooks.beforeDonate.selector, "V4: bad beforeDonate");
         }
 
@@ -711,9 +711,9 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
         _accountDelta(msg.sender, pools[poolId].currency0, delta0);
         _accountDelta(msg.sender, pools[poolId].currency1, delta1);
 
-        tag32 postHooksD = pools[poolId].hooks;
-        if (postHooksD != tag32(0) && (pools[poolId].hookFlags & HOOK_AFTER_DONATE) != 0) {
-            bytes4 sAD = IHooks(postHooksD).afterDonate(msg.sender, poolId, amount0, amount1, hookData);
+        address postHooksD = pools[poolId].hooks;
+        if (postHooksD != address(0) && (pools[poolId].hookFlags & HOOK_AFTER_DONATE) != 0) {
+            bytes4 sAD = IHooks(postHooksD).afterDonate(bytes40(msg.sender), poolId, amount0, amount1, hookData);
             require(sAD == IHooks.afterDonate.selector, "V4: bad afterDonate");
         }
         _exitPool(poolId);
@@ -721,7 +721,7 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
     }
 
     /// @notice Snapshots PoolManager's current `ShieldedAssetVault` balance for `currency` prior to transfer + `settle`.
-    function sync(tag32 currency) external onlyWhenUnlocked {
+    function sync(address currency) external onlyWhenUnlocked {
         require(msg.sender == activeLocker, "V4: NotLocker");
         syncedCurrency = currency;
         syncedBalance = IFortSwapVault(vault).poolBalance(this.address, currency);
@@ -729,7 +729,7 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
     }
 
     /// @notice Credits the caller's flash-accounting delta by the exact Vault credit received since `sync(currency)`.
-    function settle(tag32 currency) external onlyWhenUnlocked returns (uint256 paid) {
+    function settle(address currency) external onlyWhenUnlocked returns (uint256 paid) {
         require(msg.sender == activeLocker, "V4: NotLocker");
         require(hasSynced == 1 && syncedCurrency == currency, "V4: CurrencyNotSynced");
         uint128 curBal = IFortSwapVault(vault).poolBalance(this.address, currency);
@@ -737,14 +737,14 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
         require(curBal >= prevBal, "V4: balance regressed");
         paid = uint256(curBal - prevBal);
         hasSynced = 0;
-        syncedCurrency = tag32(0);
+        syncedCurrency = address(0);
         syncedBalance = 0;
         _accountDelta(msg.sender, currency, _toInt256(paid));
     }
 
     /// @notice Debits the caller's positive flash-accounting delta and disburses directly via `ShieldedAssetVault`
-    ///         (for FRC-20/WFORT or opted-in FRC-34Escrow contracts; FRC-34 user exits use `takeToTokenClaim` / `takeToShieldedClaim`).
-    function take(tag32 currency, tag32 to, uint256 amount) external onlyWhenUnlocked {
+    ///         (for FRC-20/WFORT `tag40` or opted-in FRC-34Escrow contracts; FRC-34 user exits use `takeToTokenClaim` / `takeToShieldedClaim`).
+    function take(address currency, bytes40 to, uint256 amount) external onlyWhenUnlocked {
         require(amount > 0, "V4: zero take");
         uint128 amt128 = _toUint128(amount);
         _accountDelta(msg.sender, currency, -_toInt256(amount));
@@ -752,7 +752,7 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
     }
 
     /// @notice Debits the caller's positive flash-accounting delta and emits a 1-to-1 unlinkable shielded claim!
-    function takeToShieldedClaim(tag32 currency, bytes32 claimCommitment, uint256 amount) external onlyWhenUnlocked {
+    function takeToShieldedClaim(address currency, bytes32 claimCommitment, uint256 amount) external onlyWhenUnlocked {
         require(amount > 0, "V4: zero take");
         require(claimCommitment != bytes32(0), "V4: zero claim");
         uint128 amt128 = _toUint128(amount);
@@ -761,8 +761,8 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
     }
 
     /// @notice Debits the caller's positive flash-accounting delta and disburses via `poolDisburseToClaim`
-    ///         (token-level FRC-34 `openEscrowClaim` or direct FRC-20 tag32).
-    function takeToTokenClaim(tag32 currency, bytes32 toOrClaim, uint256 amount) external onlyWhenUnlocked {
+    ///         (token-level FRC-34 `openEscrowClaim` or raw 32B FRC-20 tag).
+    function takeToTokenClaim(address currency, bytes32 toOrClaim, uint256 amount) external onlyWhenUnlocked {
         require(amount > 0, "V4: zero take");
         require(toOrClaim != bytes32(0), "V4: zero claim");
         uint128 amt128 = _toUint128(amount);
@@ -771,14 +771,14 @@ contract FortSwapV4PoolManager is IFortSwapV4PoolManager, IFRC165 {
     }
 
     /// @notice Mints ERC-6909 internal singleton claims instead of withdrawing tokens from PoolManager.
-    function mintClaim(tag32 to, tag32 currency, uint256 amount) external onlyWhenUnlocked {
-        require(to != tag32(0) && amount > 0, "V4: bad mintClaim");
+    function mintClaim(tag40 to, address currency, uint256 amount) external onlyWhenUnlocked {
+        require(to != tag40(0) && amount > 0, "V4: bad mintClaim");
         _accountDelta(msg.sender, currency, -_toInt256(amount));
         claimBalance[to][currency] += amount;
     }
 
     /// @notice Burns ERC-6909 internal singleton claims to settle negative deltas with zero external token calls.
-    function burnClaim(tag32 from, tag32 currency, uint256 amount) external onlyWhenUnlocked {
+    function burnClaim(tag40 from, address currency, uint256 amount) external onlyWhenUnlocked {
         require(from == msg.sender && amount > 0, "V4: unauthorized burnClaim");
         require(claimBalance[from][currency] >= amount, "V4: insufficient claim");
         claimBalance[from][currency] -= amount;

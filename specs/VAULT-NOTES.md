@@ -15,12 +15,12 @@ All domain separators are strictly `< KOALABEAR_MODULUS (0x7f000001)`:
 - `domainSeparator = Poseidon2Compress(Poseidon2Compress(Poseidon2(vaultAddress), Poseidon2(chainId_u64_le)), Poseidon2(genesisHash))` (wallets can also query `domainSeparator()` directly via `fort_call`)
 - `ownerPk = Poseidon2Sponge(0x46540101, [spendSk])` (`DOM_SPEND_PK`)
 - `stealth = Poseidon2Sponge(0x46543401, [ownerPk, tweak])` (`DOM_FRC34_OWNER`)
-- `assetHash = Poseidon2HashBytes(assetTag32)` (32-byte raw contract address of the FRC-20 / FRC-34 / WFORT asset)
+- `assetHash = Poseidon2HashBytes(assetAddress)` (32-byte raw contract `address` of the FRC-20 / FRC-34 / WFORT asset)
 - `noteCommitment = Poseidon2Sponge(0x46545301, [domainSeparator, assetHash, stealth, limbs5_pad8(value_u128), blinding])` (`DOM_FS_NOTE`)
 - `noteNullifier = Poseidon2Sponge(0x46545302, [domainSeparator, spendSk, noteCommitment])` (`DOM_FS_NF`)
 - `claimCommitment = Poseidon2Sponge(0x46545306, [domainSeparator, claimSecret, claimNonce])` (`DOM_FS_CLAIM`)
 - `claimNullifier = Poseidon2Sponge(0x46545307, [domainSeparator, claimSecret, fromPoolHash, assetHash, claimCommitment])` (`DOM_FS_CLAIM_NF`, scoped by `fromPoolHash = Poseidon2HashBytes(fromPool)` and `assetHash = Poseidon2HashBytes(asset)`)
-- **Bound-funding refund scoping:** Refunds opened by `consumeBoundFunding` (surplus) or `refundExpiredBoundFunding` (expired unconsumed intent) are scoped strictly under `fromPool = tag32(boundFundingKey(target, asset, intentHash))` (emitted as `pool` in `ShieldedClaimOpened`) and `asset`, preventing any cross-asset or cross-intent refund claim poisoning. Query `claimAmount(fromPool, asset, claimCommitment)` and `claimAsset(fromPool, asset, claimCommitment)` before proving `shieldedClaimToNote`.
+- **Bound-funding refund scoping:** Refunds opened by `consumeBoundFunding` (surplus) or `refundExpiredBoundFunding` (expired unconsumed intent) are scoped strictly under `fromPool = address(boundFundingKey(target, asset, intentHash))` (emitted as `pool` in `ShieldedClaimOpened`) and `asset`, preventing any cross-asset or cross-intent refund claim poisoning. Query `claimAmount(fromPool, asset, claimCommitment)` and `claimAsset(fromPool, asset, claimCommitment)` before proving `shieldedClaimToNote`.
 
 `auxHash = Poseidon2HashBytes(encryptedNotes)` binds the exact ciphertext payload inside every
 `ShieldedAssetVault` STARK proof.
@@ -52,7 +52,7 @@ output commitment `i` emitted in the same event.
 
 | Offset | Length | Field | Encoding |
 |---:|---:|---|---|
-| `0` | `32` | `asset` | Raw 32-byte contract `tag32` (Bech32m payload of the underlying `fort1...` token) |
+| `0` | `32` | `asset` | Raw 32-byte contract `address` (Bech32m payload of the underlying `fort1...` token) |
 | `32` | `32` | `tweak` | 32-byte stealth derivation tweak (`stealth = P(0x46543401, ownerPk, tweak)`) |
 | `64` | `32` | `blinding` | 32-byte KoalaBear note blinding factor |
 | `96` | `16` | `value` | `uint128` little-endian token base units |
@@ -83,11 +83,11 @@ Every `ShieldedAssetVault` Merkle leaf insertion occurs in exact log order `(blo
 
 | Event | Signature | Inserted Leaves (in exact order) | `args_hex` Offsets | `encryptedNotes` Slot Mapping |
 |---|---|---|---|---|
-| `ShieldedDeposited` | `(tag32 asset, bytes32 outCm0, bytes32 outCm1, uint128 amount, bytes32 auxHash, bytes encryptedNotes)` | `[outCm0, outCm1]` (2 leaves) | `asset: 0..32`, `outCm0: 32..64`, `outCm1: 64..96`, `amount: 96..112`, `auxHash: 112..144`, `encryptedNotes: u16@144` | `slot 0 -> outCm0`, `slot 1 -> outCm1` |
+| `ShieldedDeposited` | `(address asset, bytes32 outCm0, bytes32 outCm1, uint128 amount, bytes32 auxHash, bytes encryptedNotes)` | `[outCm0, outCm1]` (2 leaves) | `asset: 0..32`, `outCm0: 32..64`, `outCm1: 64..96`, `amount: 96..112`, `auxHash: 112..144`, `encryptedNotes: u16@144` | `slot 0 -> outCm0`, `slot 1 -> outCm1` |
 | `ShieldedNoteTransferred` | `(bytes32 assetHash, bytes32 nf0, bytes32 nf1, bytes32 outCm0, bytes32 outCm1, bytes32 auxHash, bytes encryptedNotes)` | `[outCm0, outCm1]` (2 leaves) | `assetHash: 0..32`, `nf0: 32..64`, `nf1: 64..96`, `outCm0: 96..128`, `outCm1: 128..160`, `auxHash: 160..192`, `encryptedNotes: u16@192` | `slot 0 -> outCm0`, `slot 1 -> outCm1` |
-| `ShieldedPoolFunded` | `(tag32 pool, tag32 asset, bytes32 nf0, bytes32 nf1, bytes32 changeCm, uint128 amount, bytes32 auxHash, bytes encryptedNotes)` | `[changeCm]` (1 leaf) | `pool: 0..32`, `asset: 32..64`, `nf0: 64..96`, `nf1: 96..128`, `changeCm: 128..160`, `amount: 160..176`, `auxHash: 176..208`, `encryptedNotes: u16@208` | `slot 0 -> changeCm` |
-| `ShieldedClaimMinted` | `(bytes32 claimCommitment, bytes32 claimNf, tag32 asset, bytes32 outCm0, bytes32 outCm1, uint128 amount, bytes32 auxHash, bytes encryptedNotes)` | `[outCm0, outCm1]` (2 leaves) | `claimCommitment: 0..32`, `claimNf: 32..64`, `asset: 64..96`, `outCm0: 96..128`, `outCm1: 128..160`, `amount: 160..176`, `auxHash: 176..208`, `encryptedNotes: u16@208` | `slot 0 -> outCm0`, `slot 1 -> outCm1` |
-| `ShieldedWithdrawn` | `(tag32 asset, bytes32 nf0, bytes32 nf1, bytes32 changeCm, uint128 amount, bytes32 auxHash, bytes encryptedNotes)` | `[changeCm]` (1 leaf) | `asset: 0..32`, `nf0: 32..64`, `nf1: 64..96`, `changeCm: 96..128`, `amount: 128..144`, `auxHash: 144..176`, `encryptedNotes: u16@176` | `slot 0 -> changeCm` |
+| `ShieldedPoolFunded` | `(address pool, address asset, bytes32 nf0, bytes32 nf1, bytes32 changeCm, uint128 amount, bytes32 auxHash, bytes encryptedNotes)` | `[changeCm]` (1 leaf) | `pool: 0..32`, `asset: 32..64`, `nf0: 64..96`, `nf1: 96..128`, `changeCm: 128..160`, `amount: 160..176`, `auxHash: 176..208`, `encryptedNotes: u16@208` | `slot 0 -> changeCm` |
+| `ShieldedClaimMinted` | `(bytes32 claimCommitment, bytes32 claimNf, address asset, bytes32 outCm0, bytes32 outCm1, uint128 amount, bytes32 auxHash, bytes encryptedNotes)` | `[outCm0, outCm1]` (2 leaves) | `claimCommitment: 0..32`, `claimNf: 32..64`, `asset: 64..96`, `outCm0: 96..128`, `outCm1: 128..160`, `amount: 160..176`, `auxHash: 176..208`, `encryptedNotes: u16@208` | `slot 0 -> outCm0`, `slot 1 -> outCm1` |
+| `ShieldedWithdrawn` | `(address asset, bytes32 nf0, bytes32 nf1, bytes32 changeCm, uint128 amount, bytes32 auxHash, bytes encryptedNotes)` | `[changeCm]` (1 leaf) | `asset: 0..32`, `nf0: 32..64`, `nf1: 64..96`, `changeCm: 96..128`, `amount: 128..144`, `auxHash: 144..176`, `encryptedNotes: u16@176` | `slot 0 -> changeCm` |
 
 ### Merkle Tree Validation
 

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma forlica ^0.8.0;
+pragma forlica ^0.9.0;
 
 import "../interfaces/IFRC165.for";
 import "../interfaces/IFRC34.for";
@@ -31,20 +31,20 @@ contract ShieldedFRC34Token is IFRC34, IFRC34Escrow, IFRC165 {
     mapping(bytes32 => bool) private seenKvCommitments;
 
     /// Contract-only escrow balances (keyed strictly by contract address, NEVER user wallets).
-    mapping(tag32 => uint128) public escrowBalance;
+    mapping(address => uint128) public escrowBalance;
     /// Depositor-bound escrow receipts keyed by `(targetContract, depositCommitment)` so uncredited
     /// escrow sitting in a vault can NEVER be front-run or claimed by another caller.
-    mapping(tag32 => mapping(bytes32 => uint128)) public escrowDepositAmount;
-    mapping(tag32 => mapping(bytes32 => bool)) private usedEscrowDeposits;
+    mapping(address => mapping(bytes32 => uint128)) public escrowDepositAmount;
+    mapping(address => mapping(bytes32 => bool)) private usedEscrowDeposits;
     /// 1-to-1 unique shielded disbursement claims scoped by `(fromContract, claimCommitment)`
     /// so no external contract can poison another contract's claim namespace.
-    mapping(tag32 => mapping(bytes32 => uint128)) public escrowClaimAmount;
-    mapping(tag32 => mapping(bytes32 => bool)) private usedEscrowClaims;
+    mapping(address => mapping(bytes32 => uint128)) public escrowClaimAmount;
+    mapping(address => mapping(bytes32 => bool)) private usedEscrowClaims;
 
-    event ShieldedEscrowDeposited(tag32 indexed targetContract, bytes32 indexed depositCommitment, bytes32 indexed nf0, bytes32 nf1, bytes32 changeCm, uint128 amount, bytes32 auxHash, bytes encryptedNotes);
-    event EscrowDepositConsumed(tag32 indexed targetContract, bytes32 indexed depositCommitment, uint128 amount);
-    event EscrowTransferred(tag32 indexed fromContract, tag32 indexed toContract, uint128 amount);
-    event EscrowClaimOpened(tag32 indexed fromContract, bytes32 indexed claimCommitment, uint128 amount);
+    event ShieldedEscrowDeposited(address indexed targetContract, bytes32 indexed depositCommitment, bytes32 indexed nf0, bytes32 nf1, bytes32 changeCm, uint128 amount, bytes32 auxHash, bytes encryptedNotes);
+    event EscrowDepositConsumed(address indexed targetContract, bytes32 indexed depositCommitment, uint128 amount);
+    event EscrowTransferred(address indexed fromContract, address indexed toContract, uint128 amount);
+    event EscrowClaimOpened(address indexed fromContract, bytes32 indexed claimCommitment, uint128 amount);
     event ShieldedEscrowClaimed(bytes32 indexed claimCommitment, bytes32 indexed claimNf, bytes32 outCm0, bytes32 outCm1, uint128 amount, bytes32 auxHash, bytes encryptedNotes);
 
     constructor(
@@ -418,7 +418,7 @@ contract ShieldedFRC34Token is IFRC34, IFRC34Escrow, IFRC165 {
         private bytes32 changeStealth,
         private bytes32 changeBlind,
         private uint128 valChange,
-        tag32 targetContract,
+        address targetContract,
         bytes32 targetHash,
         bytes32 depositCommitment,
         bytes32 domainSep,
@@ -461,7 +461,7 @@ contract ShieldedFRC34Token is IFRC34, IFRC34Escrow, IFRC165 {
         }
 
         require(domainSeparator != bytes32(0) && domainSep == domainSeparator, "FRC34: domain mismatch");
-        require(targetContract != tag32(0), "FRC34: zero target");
+        require(targetContract != address(0), "FRC34: zero target");
         require(targetHash == crypto.poseidon2(targetContract), "FRC34: targetHash mismatch");
         bool targetOptedIn = false;
         try IFRC34EscrowReceiver(targetContract).acceptsFRC34Escrow() returns (bool okRecv) {
@@ -492,7 +492,7 @@ contract ShieldedFRC34Token is IFRC34, IFRC34Escrow, IFRC165 {
     function consumeEscrowDeposit(bytes32 depositCommitment, uint128 amount) external returns (bool) {
         require(depositCommitment != bytes32(0), "FRC34: zero depositCommitment");
         require(amount > 0, "FRC34: zero amount");
-        tag32 targetContract = msg.sender;
+        address targetContract = address(msg.sender);
         require(escrowBalance[targetContract] >= amount, "FRC34: insufficient escrow");
         uint128 deposited = escrowDepositAmount[targetContract][depositCommitment];
         require(deposited > 0 && deposited == amount, "FRC34: invalid escrow deposit");
@@ -502,15 +502,15 @@ contract ShieldedFRC34Token is IFRC34, IFRC34Escrow, IFRC165 {
     }
 
     /// @notice Contract-to-contract escrow balance transfer (msg.sender is the calling contract's address).
-    function transferEscrow(tag32 toContract, uint128 amount) external returns (bool) {
-        require(toContract != tag32(0), "FRC34: zero target");
+    function transferEscrow(address toContract, uint128 amount) external returns (bool) {
+        require(toContract != address(0), "FRC34: zero target");
         require(amount > 0, "FRC34: zero amount");
         bool toOptedIn = false;
         try IFRC34EscrowReceiver(toContract).acceptsFRC34Escrow() returns (bool okTo) {
             toOptedIn = okTo;
         } catch {}
         require(toOptedIn, "FRC34: target must accept escrow");
-        tag32 fromContract = msg.sender;
+        address fromContract = address(msg.sender);
         require(escrowBalance[fromContract] >= amount, "FRC34: insufficient escrow");
         escrowBalance[fromContract] -= amount;
         escrowBalance[toContract] += amount;
@@ -524,7 +524,7 @@ contract ShieldedFRC34Token is IFRC34, IFRC34Escrow, IFRC165 {
     function openEscrowClaim(bytes32 claimCommitment, uint128 amount) external returns (bool) {
         require(claimCommitment != bytes32(0), "FRC34: zero claim");
         require(amount > 0, "FRC34: zero amount");
-        tag32 fromContract = msg.sender;
+        address fromContract = address(msg.sender);
         require(escrowBalance[fromContract] >= amount, "FRC34: insufficient escrow");
         uint128 existing = escrowClaimAmount[fromContract][claimCommitment];
         if (usedEscrowClaims[fromContract][claimCommitment]) {
@@ -554,7 +554,7 @@ contract ShieldedFRC34Token is IFRC34, IFRC34Escrow, IFRC165 {
         private bytes32 outStealth1,
         private bytes32 outBlind1,
         private uint128 valOut1,
-        tag32 fromContract,
+        address fromContract,
         bytes32 fromContractHash,
         bytes32 domainSep,
         bytes32 claimCommitment,
@@ -582,7 +582,7 @@ contract ShieldedFRC34Token is IFRC34, IFRC34Escrow, IFRC165 {
         }
 
         require(domainSeparator != bytes32(0) && domainSep == domainSeparator, "FRC34: domain mismatch");
-        require(fromContract != tag32(0), "FRC34: zero fromContract");
+        require(fromContract != address(0), "FRC34: zero fromContract");
         require(fromContractHash == crypto.poseidon2(fromContract), "FRC34: fromContractHash mismatch");
         uint128 owed = escrowClaimAmount[fromContract][claimCommitment];
         require(owed > 0 && owed == amount, "FRC34: invalid claim");

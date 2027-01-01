@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma forlica ^0.8.0;
+pragma forlica ^0.9.0;
 
 import "../interfaces/IFRC165.for";
 import "../interfaces/IFortSwapVault.for";
@@ -18,8 +18,8 @@ contract FortSwapV4Router is IUnlockCallback, IFRC165 {
     uint8 private constant ACT_MOD_LIQ = 3;
     uint8 private constant ACT_DONATE = 4;
 
-    tag32 public poolManager;
-    tag32 public vault;
+    address public poolManager;
+    address public vault;
     bytes32 public genesisHash;
     bytes32 public domainSeparator;
     mapping(bytes32 => bool) public isActionNullified;
@@ -28,9 +28,9 @@ contract FortSwapV4Router is IUnlockCallback, IFRC165 {
     event ShieldedV4MultiHopSwap(bytes32 indexed poolId0, bytes32 indexed poolId1, uint256 amountIn, uint256 amountOut, bytes32 claimCommitment);
     event ShieldedV4Liquidity(bytes32 indexed poolId, bytes32 indexed positionCommitment, bytes32 indexed actionNf, int128 liquidityDelta, int256 delta0, int256 delta1);
 
-    constructor(tag32 _poolManager, tag32 _vault, uint64 _chainId, bytes32 _genesisHash) {
-        require(_poolManager != tag32(0), "V4R: zero pm");
-        require(_vault != tag32(0), "V4R: zero vault");
+    constructor(address _poolManager, address _vault, uint64 _chainId, bytes32 _genesisHash) {
+        require(_poolManager != address(0), "V4R: zero pm");
+        require(_vault != address(0), "V4R: zero vault");
         require(_chainId > 0, "V4R: zero chainId");
         require(_genesisHash != bytes32(0), "V4R: zero genesisHash");
         poolManager = _poolManager;
@@ -48,7 +48,7 @@ contract FortSwapV4Router is IUnlockCallback, IFRC165 {
         return uint128(x);
     }
 
-    function _settleToPoolManager(tag32 currency, uint128 amount) internal {
+    function _settleToPoolManager(address currency, uint128 amount) internal {
         if (amount == 0) {
             return;
         }
@@ -58,7 +58,7 @@ contract FortSwapV4Router is IUnlockCallback, IFRC165 {
         require(paid == uint256(amount), "V4R: settle mismatch");
     }
 
-    function _consumeAndSettle(tag32 currency, bytes32 intentHash, uint128 amount) internal {
+    function _consumeAndSettle(address currency, bytes32 intentHash, uint128 amount) internal {
         if (amount == 0) {
             return;
         }
@@ -67,8 +67,8 @@ contract FortSwapV4Router is IUnlockCallback, IFRC165 {
         _settleToPoolManager(currency, amount);
     }
 
-    function _verifyPoolCurrencies(bytes32 poolId, tag32 currency0, tag32 currency1) internal view {
-        (tag32 pm0, tag32 pm1, ) = IFortSwapV4PoolManager(poolManager).getPoolCurrencies(poolId);
+    function _verifyPoolCurrencies(bytes32 poolId, address currency0, address currency1) internal view {
+        (address pm0, address pm1, ) = IFortSwapV4PoolManager(poolManager).getPoolCurrencies(poolId);
         require(pm0 == currency0 && pm1 == currency1, "V4R: currency mismatch");
     }
 
@@ -76,8 +76,8 @@ contract FortSwapV4Router is IUnlockCallback, IFRC165 {
     ///         (e.g., via `ShieldedAssetVault.shieldedFundPool`) and output is emitted as an unlinkable shielded claim.
     function swapSingleShielded(
         bytes32 poolId,
-        tag32 currencyIn,
-        tag32 currencyOut,
+        address currencyIn,
+        address currencyOut,
         bool zeroForOne,
         uint128 amountIn,
         uint128 minAmountOut,
@@ -114,8 +114,8 @@ contract FortSwapV4Router is IUnlockCallback, IFRC165 {
         bytes32 poolId1,
         bool zeroForOne1,
         uint256 sqrtLimit1,
-        tag32 currencyIn,
-        tag32 currencyOut,
+        address currencyIn,
+        address currencyOut,
         uint128 amountIn,
         uint128 minAmountOut,
         bytes32 claimCommitment,
@@ -145,8 +145,8 @@ contract FortSwapV4Router is IUnlockCallback, IFRC165 {
     /// @notice Public/Router-scoped liquidity modification settled via intent-bound Vault credit and shielded claims.
     function modifyLiquidity(
         bytes32 poolId,
-        tag32 currency0,
-        tag32 currency1,
+        address currency0,
+        address currency1,
         bytes32 positionSalt,
         int32 tickLower,
         int32 tickUpper,
@@ -158,7 +158,7 @@ contract FortSwapV4Router is IUnlockCallback, IFRC165 {
     ) external returns (int256 delta0, int256 delta1) {
         require(block.timestamp <= deadlineMs, "V4R: expired");
         _verifyPoolCurrencies(poolId, currency0, currency1);
-        bytes32 salt = sha3(abi.encode(msg.sender, positionSalt));
+        bytes32 salt = sha3(abi.encode(bytes32(msg.sender), positionSalt));
         bytes memory payload = abi.encode(
             uint8(3),
             poolId,
@@ -186,8 +186,8 @@ contract FortSwapV4Router is IUnlockCallback, IFRC165 {
         private bytes32 spendSk,
         private bytes32 positionSalt,
         private bytes32 actionNonce,
-        tag32 currency0,
-        tag32 currency1,
+        address currency0,
+        address currency1,
         bytes32 domainSep,
         bytes32 rangeHash,
         bytes32 positionCommitment,
@@ -260,10 +260,10 @@ contract FortSwapV4Router is IUnlockCallback, IFRC165 {
     }
 
     /// @notice Donates currency0/currency1 from intent-bound Router Vault credit directly to in-range LPs of `poolId`.
-    function donate(bytes32 poolId, tag32 currency0, tag32 currency1, uint128 amount0, uint128 amount1, bytes memory hookData, uint64 deadlineMs) external {
+    function donate(bytes32 poolId, address currency0, address currency1, uint128 amount0, uint128 amount1, bytes memory hookData, uint64 deadlineMs) external {
         require(block.timestamp <= deadlineMs, "V4R: expired");
         _verifyPoolCurrencies(poolId, currency0, currency1);
-        bytes memory payload = abi.encode(uint8(4), poolId, currency0, currency1, amount0, amount1, msg.sender, hookData);
+        bytes memory payload = abi.encode(uint8(4), poolId, currency0, currency1, amount0, amount1, bytes32(msg.sender), hookData);
         IFortSwapV4PoolManager(poolManager).unlock(payload);
     }
 
@@ -271,15 +271,15 @@ contract FortSwapV4Router is IUnlockCallback, IFRC165 {
         (
             ,
             bytes32 poolId,
-            tag32 currencyIn,
-            tag32 currencyOut,
+            address currencyIn,
+            address currencyOut,
             bool zeroForOne,
             uint128 amountIn,
             uint128 minAmountOut,
             uint256 sqrtLimit,
             bytes32 claimCommitment,
             bytes memory hookData
-        ) = abi.decode(data, (uint8, bytes32, tag32, tag32, bool, uint128, uint128, uint256, bytes32, bytes));
+        ) = abi.decode(data, (uint8, bytes32, address, address, bool, uint128, uint128, uint256, bytes32, bytes));
 
         (int256 d0, int256 d1) = IFortSwapV4PoolManager(poolManager).swap(
             poolId,
@@ -312,12 +312,12 @@ contract FortSwapV4Router is IUnlockCallback, IFRC165 {
             bytes32 poolId1,
             bool zeroForOne1,
             uint256 sqrtLimit1,
-            tag32 currencyIn2,
-            tag32 currencyOut2,
+            address currencyIn2,
+            address currencyOut2,
             uint128 amountIn2,
             uint128 minAmountOut2,
             bytes32 claimCommitment2
-        ) = abi.decode(data, (uint8, bytes32, bool, uint256, bytes32, bool, uint256, tag32, tag32, uint128, uint128, bytes32));
+        ) = abi.decode(data, (uint8, bytes32, bool, uint256, bytes32, bool, uint256, address, address, uint128, uint128, bytes32));
 
         bytes memory emptyHook = hex"";
         (int256 h0d0, int256 h0d1) = IFortSwapV4PoolManager(poolManager).swap(
@@ -356,8 +356,8 @@ contract FortSwapV4Router is IUnlockCallback, IFRC165 {
         (
             ,
             bytes32 poolIdM,
-            tag32 cur0M,
-            tag32 cur1M,
+            address cur0M,
+            address cur1M,
             bytes32 saltM,
             int32 tickLowerM,
             int32 tickUpperM,
@@ -365,7 +365,7 @@ contract FortSwapV4Router is IUnlockCallback, IFRC165 {
             bytes32 claim0M,
             bytes32 claim1M,
             bytes memory hookDataM
-        ) = abi.decode(data, (uint8, bytes32, tag32, tag32, bytes32, int32, int32, int128, bytes32, bytes32, bytes));
+        ) = abi.decode(data, (uint8, bytes32, address, address, bytes32, int32, int32, int128, bytes32, bytes32, bytes));
 
         (int256 md0, int256 md1) = IFortSwapV4PoolManager(poolManager).modifyLiquidity(
             poolIdM,
@@ -401,13 +401,13 @@ contract FortSwapV4Router is IUnlockCallback, IFRC165 {
         (
             ,
             bytes32 poolIdD,
-            tag32 cur0D,
-            tag32 cur1D,
+            address cur0D,
+            address cur1D,
             uint128 amt0D,
             uint128 amt1D,
-            tag32 callerD,
+            bytes32 callerD,
             bytes memory hookDataD
-        ) = abi.decode(data, (uint8, bytes32, tag32, tag32, uint128, uint128, tag32, bytes));
+        ) = abi.decode(data, (uint8, bytes32, address, address, uint128, uint128, bytes32, bytes));
 
         IFortSwapV4PoolManager(poolManager).donate(poolIdD, uint256(amt0D), uint256(amt1D), hookDataD);
         bytes32 ih4 = crypto.poseidon2(
@@ -419,7 +419,7 @@ contract FortSwapV4Router is IUnlockCallback, IFRC165 {
     }
 
     function unlockCallback(bytes memory data) external returns (bytes memory) {
-        require(msg.sender == poolManager, "V4R: only PoolManager");
+        require(address(msg.sender) == poolManager, "V4R: only PoolManager");
         require(data.length >= 1, "V4R: empty callback");
         uint8 action = uint8(data[0]);
         if (action == ACT_SWAP_SINGLE) { return _cbSwapSingle(data); }

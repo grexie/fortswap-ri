@@ -12,12 +12,12 @@
 
 use forc::{compile_for_with_imports, CompileOutput, StorageTarget};
 use fort_crypto::{
-    compute_value_commitment, fip4_selector, koala_digest_to_bytes32, random_bytes, sha3_256,
-    Address, EncryptedNote, ShieldedNote, ShieldedWallet, SpendWitness, StarkShieldedEngine,
-    DOM_SPEND_PK, NATIVE_FORT_ASSET_ID,
+    compute_value_commitment, derive_tag40, fip4_selector, koala_digest_to_bytes32, random_bytes,
+    sha3_256, Address, EncryptedNote, ShieldedNote, ShieldedWallet, SpendWitness,
+    StarkShieldedEngine, DOM_SPEND_PK, NATIVE_FORT_ASSET_ID,
 };
 use fort_node::types::{
-    default_genesis_hash, ShieldedTxBody, TxBody, TxEnvelope, TxKind, TxWitness,
+    ShieldedTxBody, TxBody, TxEnvelope, TxKind, TxWitness,
 };
 use fort_state::NoteCommitmentTree;
 use fort_vm::MAX_DEPLOY_CODE_BYTES;
@@ -28,6 +28,9 @@ use std::path::PathBuf;
 use std::process::Command;
 
 const CHAIN_ID: u64 = 4314;
+/// Canonical v0.9.4 Maranaia Testnet (Chain 4314) genesis hash.
+const MARANAIA_V094_GENESIS_HASH_HEX: &str =
+    "9052935d74fd616017059ba7fc7b0806faef44e462da5f7f3a28db51668460ec";
 const DEFAULT_RPC: &str = "https://rpc.testnet-maranaia.fortitude.grexie.com";
 const LIVE_TFRC20_ADDR: &str = "fort1t3quaxxvfrmlk9rtvftddn7wv7khzfsdntv76tq7wnvpz77vhdpq2cy7kj";
 const LIVE_SPRV_ADDR: &str = "fort10dsd0e8dcrxlhzct95d588gruu3nusvjz0dkdlame4mkteyqm00stc3jd0";
@@ -72,7 +75,7 @@ fn u256_le(v: u128) -> [u8; 32] {
 }
 
 fn sort_currencies(a: Address, b: Address) -> (Address, Address) {
-    // Forlica `uint256(tag32)` compares big-endian 32-byte words.
+    // Forlica `uint256(address)` compares big-endian 32-byte words.
     if a.as_bytes() < b.as_bytes() {
         (a, b)
     } else {
@@ -204,9 +207,12 @@ impl LiveDeployer {
                 }
             }
         }
-        let fallback = default_genesis_hash(CHAIN_ID);
+        let fallback: [u8; 32] = hex::decode(MARANAIA_V094_GENESIS_HASH_HEX)
+            .expect("valid v0.9.4 Maranaia genesis hex")
+            .try_into()
+            .expect("32-byte genesis hash");
         println!(
-            "FALLBACK_GENESIS_HASH (/status omitted genesis_hash): 0x{}",
+            "FALLBACK_GENESIS_HASH (/status omitted genesis_hash, using v0.9.4 Maranaia canonical): 0x{}",
             hex::encode(fallback)
         );
         fallback
@@ -656,13 +662,14 @@ fn main() {
         &sha3_256(&pusd_code.component_wasm),
     );
     let pusd_holder_tag = d.wallet.derive_caller_tag(&pusd_pred, None);
+    let pusd_holder_tag40 = derive_tag40(pusd_holder_tag, CHAIN_ID, pusd_pred);
     let mut init_pusd = Vec::new();
     push_fip4_bytes(&mut init_pusd, b"FortSwap Permit USD");
     push_fip4_bytes(&mut init_pusd, b"pUSD");
     init_pusd.push(6u8);
     push_fip4_bytes(&mut init_pusd, b"https://fortitude.grexie.com/logo.png");
     init_pusd.extend_from_slice(&u256_le(1_000_000_000_000u128));
-    init_pusd.extend_from_slice(&pusd_holder_tag);
+    init_pusd.extend_from_slice(&pusd_holder_tag40);
     init_pusd.extend_from_slice(&CHAIN_ID.to_le_bytes());
     init_pusd.extend_from_slice(&genesis);
     let (pusd_addr, rec) = d.deploy_contract(
@@ -715,8 +722,9 @@ fn main() {
         &sha3_256(&v2_factory_code.component_wasm),
     );
     let v2_setter_tag = d.wallet.derive_caller_tag(&v2_factory_pred, None);
+    let v2_setter_tag40 = derive_tag40(v2_setter_tag, CHAIN_ID, v2_factory_pred);
     let mut init_v2f = Vec::new();
-    init_v2f.extend_from_slice(&v2_setter_tag);
+    init_v2f.extend_from_slice(&v2_setter_tag40);
     init_v2f.extend_from_slice(vault_addr.as_bytes());
     init_v2f.extend_from_slice(v2_pair_impl.as_bytes());
     init_v2f.extend_from_slice(&CHAIN_ID.to_le_bytes());
@@ -764,8 +772,9 @@ fn main() {
         &sha3_256(&v3_factory_code.component_wasm),
     );
     let v3_owner_tag = d.wallet.derive_caller_tag(&v3_factory_pred, None);
+    let v3_owner_tag40 = derive_tag40(v3_owner_tag, CHAIN_ID, v3_factory_pred);
     let mut init_v3f = Vec::new();
-    init_v3f.extend_from_slice(&v3_owner_tag);
+    init_v3f.extend_from_slice(&v3_owner_tag40);
     init_v3f.extend_from_slice(vault_addr.as_bytes());
     init_v3f.extend_from_slice(v3_pool_impl.as_bytes());
     init_v3f.extend_from_slice(&CHAIN_ID.to_le_bytes());
@@ -902,16 +911,47 @@ fn main() {
         "sGOLD must support FRC-34 (0x8aca7b37)"
     );
     let mut si_frc20 = fip4_selector("supportsInterface(bytes4)").to_vec();
-    si_frc20.extend_from_slice(&[0xb0, 0x3c, 0x30, 0x88]);
+    si_frc20.extend_from_slice(&[0x4b, 0x0d, 0x70, 0x34]);
     assert_eq!(
         d.static_call(wfort_addr, &si_frc20),
         vec![1u8],
-        "WFORT must support FRC-20 (0xb03c3088)"
+        "WFORT must support tag40 FRC-20 (0x4b0d7034)"
     );
     assert_eq!(
         d.static_call(pusd_addr, &si_frc20),
         vec![1u8],
-        "pUSD must support FRC-20 (0xb03c3088)"
+        "pUSD must support tag40 FRC-20 (0x4b0d7034)"
+    );
+    let mut si_push = fip4_selector("supportsInterface(bytes4)").to_vec();
+    si_push.extend_from_slice(&[0x5c, 0x76, 0x62, 0x78]);
+    assert_eq!(
+        d.static_call(wfort_addr, &si_push),
+        vec![1u8],
+        "WFORT must support IFRC20Push (0x5c766278)"
+    );
+    assert_eq!(
+        d.static_call(pusd_addr, &si_push),
+        vec![1u8],
+        "pUSD must support IFRC20Push (0x5c766278)"
+    );
+    let mut si_permit = fip4_selector("supportsInterface(bytes4)").to_vec();
+    si_permit.extend_from_slice(&[0x3d, 0x59, 0x37, 0xa6]);
+    assert_eq!(
+        d.static_call(wfort_addr, &si_permit),
+        vec![1u8],
+        "WFORT must support IFRC2634ScopedPermit (0x3d5937a6)"
+    );
+    assert_eq!(
+        d.static_call(pusd_addr, &si_permit),
+        vec![1u8],
+        "pUSD must support IFRC2634ScopedPermit (0x3d5937a6)"
+    );
+    let mut si_recv = fip4_selector("supportsInterface(bytes4)").to_vec();
+    si_recv.extend_from_slice(&[0xad, 0x53, 0x7f, 0xe0]);
+    assert_eq!(
+        d.static_call(vault_addr, &si_recv),
+        vec![1u8],
+        "ShieldedAssetVault must support IFRC20Receiver (0xad537fe0)"
     );
 
     // Auto-detect token standard on ShieldedAssetVault for tFRC20/WFORT/pUSD (1), sUSD/sGOLD (2), and sPRV (3)
@@ -933,7 +973,7 @@ fn main() {
         ("sGOLD", sgold_addr, 2u8),
         ("sPRV", sprv_addr, 3u8),
     ] {
-        let mut det = fip4_selector("assetKind(tag32)").to_vec();
+        let mut det = fip4_selector("assetKind(address)").to_vec();
         det.extend_from_slice(addr.as_bytes());
         let got = d.static_call(vault_addr, &det);
         assert_eq!(got, vec![expected], "Vault assetKind({label}) expected {expected}, got {got:?}");
@@ -942,12 +982,12 @@ fn main() {
 
     // 12. Create live V2 Pair (tFRC20 / sUSD) via FORTCLN1 clone in FortSwapV2Factory
     let (c0, c1) = sort_currencies(tfrc20_addr, susd_addr);
-    let mut pl_v2 = fip4_selector("createPair(tag32,tag32)").to_vec();
+    let mut pl_v2 = fip4_selector("createPair(address,address)").to_vec();
     pl_v2.extend_from_slice(tfrc20_addr.as_bytes());
     pl_v2.extend_from_slice(susd_addr.as_bytes());
     let v2_rcpt = d.call_contract(v2_factory_addr, pl_v2, 8_000_000);
     let v2_tx = fmt_tx_hash(&v2_rcpt["tx_hash"]);
-    let mut pl_get_v2 = fip4_selector("getPair(tag32,tag32)").to_vec();
+    let mut pl_get_v2 = fip4_selector("getPair(address,address)").to_vec();
     pl_get_v2.extend_from_slice(c0.as_bytes());
     pl_get_v2.extend_from_slice(c1.as_bytes());
     let mut v2_pair_addr = v2_rcpt["output"]
@@ -973,13 +1013,13 @@ fn main() {
     );
 
     // 13. Create & initialize live V3 Pool (tFRC20 / sUSD, 30 bps / fee=3000) via FORTCLN1 clone
-    let mut pl_v3 = fip4_selector("createPool(tag32,tag32,u32)").to_vec();
+    let mut pl_v3 = fip4_selector("createPool(address,address,u32)").to_vec();
     pl_v3.extend_from_slice(tfrc20_addr.as_bytes());
     pl_v3.extend_from_slice(susd_addr.as_bytes());
     pl_v3.extend_from_slice(&3000u32.to_le_bytes());
     let v3_rcpt = d.call_contract(v3_factory_addr, pl_v3, 8_000_000);
     let v3_tx = fmt_tx_hash(&v3_rcpt["tx_hash"]);
-    let mut pl_get_v3 = fip4_selector("getPool(tag32,tag32,u32)").to_vec();
+    let mut pl_get_v3 = fip4_selector("getPool(address,address,u32)").to_vec();
     pl_get_v3.extend_from_slice(c0.as_bytes());
     pl_get_v3.extend_from_slice(c1.as_bytes());
     pl_get_v3.extend_from_slice(&3000u32.to_le_bytes());
@@ -1012,7 +1052,7 @@ fn main() {
 
     // 14. Initialize live V4 Singleton Pool (tFRC20 / sUSD, DYNAMIC_FEE_FLAG=0x800000, ShieldedDynamicFeeHook)
     let mut pl_v4_init =
-        fip4_selector("initialize(tag32,tag32,u32,i32,tag32,uint256)").to_vec();
+        fip4_selector("initialize(address,address,u32,i32,address,uint256)").to_vec();
     pl_v4_init.extend_from_slice(c0.as_bytes());
     pl_v4_init.extend_from_slice(c1.as_bytes());
     pl_v4_init.extend_from_slice(&0x800000u32.to_le_bytes());
@@ -1022,7 +1062,7 @@ fn main() {
     let v4_init_rcpt = d.call_contract(v4_pm_addr, pl_v4_init, 6_000_000);
     let v4_init_tx = fmt_tx_hash(&v4_init_rcpt["tx_hash"]);
 
-    let mut pl_pid = fip4_selector("computePoolId(tag32,tag32,u32,i32,tag32)").to_vec();
+    let mut pl_pid = fip4_selector("computePoolId(address,address,u32,i32,address)").to_vec();
     pl_pid.extend_from_slice(c0.as_bytes());
     pl_pid.extend_from_slice(c1.as_bytes());
     pl_pid.extend_from_slice(&0x800000u32.to_le_bytes());
@@ -1041,7 +1081,7 @@ fn main() {
     println!("INITIALIZED_V4_POOL (tFRC20/sUSD, dynamic hook) pool_id={v4_pool_id_hex} tx={v4_init_tx}");
 
     let manifest = json!({
-        "release_version": "0.8.7",
+        "release_version": "0.9.4",
         "contract_count": contracts.len(),
         "network": "Fortitude Maranaia Testnet",
         "chain_id": CHAIN_ID,

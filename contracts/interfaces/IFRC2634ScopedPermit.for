@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT
-pragma forlica ^0.8.0;
+pragma forlica ^0.9.0;
 
-/// @title IFRC2634ScopedPermit — Atomic Cross-Contract Scoped Spending Authorization for FRC-20
+/// @title IFRC2634ScopedPermit — Atomic Cross-Contract Scoped Spending Authorization for FRC-20 (0x3d5937a6)
 /// @notice Extension to FRC-2634 (FIP-114 Level 2) allowing a wallet or relayer to execute a
-///         single top-level atomic transaction (`consumeScopedPermitAndCall`) on the FRC-20 token
+///         single top-level atomic transaction (`consumeScopedPermitAndCall`, `0xc6d5e2bd`) on the FRC-20 token
 ///         that verifies the FIP-114 L2 STARK permit proof (up to 262 KiB), nullifies `permitNf`,
 ///         transfers `amount <= maxAmount` from the owner's token-scoped tag to `spender`, and
-///         atomically invokes `IFRC20Receiver(spender).onFRC20Received(owner, amount, callbackData)`
+///         atomically invokes `IFRC20Receiver(spender).onFRC20Received(bytes40(owner), amount, callbackData)`
 ///         with `callbackData` cryptographically bound via `operationHash == crypto.poseidon2(callbackData)`.
 ///
 ///         Zero separate `approve()` step, zero shared caller identity across contracts, and
@@ -19,7 +19,7 @@ interface IFRC2634ScopedPermit {
     event ScopedPermitConsumed(
         bytes32 indexed permitNf,
         bytes32 indexed tokenOwnerTag,
-        tag32 indexed spender,
+        address indexed spender,
         uint128 amount,
         bytes32 operationHash
     );
@@ -30,7 +30,7 @@ interface IFRC2634ScopedPermit {
 
     function consumeScopedPermitAndCall(
         bytes32 tokenOwnerTag,
-        tag32 spender,
+        address spender,
         bytes32 spenderHash,
         bytes32 operationHash,
         bytes32 genesisDigest,

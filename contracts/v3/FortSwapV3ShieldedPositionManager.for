@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma forlica ^0.8.0;
+pragma forlica ^0.9.0;
 
 import "../interfaces/IFRC165.for";
 import "../interfaces/IFortSwapV3.for";
@@ -18,9 +18,9 @@ contract FortSwapV3ShieldedPositionManager is IFRC165 {
     bytes32 public domainSeparator;
     mapping(bytes32 => bool) public isActionNullified;
 
-    event ShieldedV3Mint(tag32 indexed pool, bytes32 indexed positionCommitment, bytes32 indexed actionNf, int32 tickLower, int32 tickUpper, uint128 liquidity, uint256 amount0, uint256 amount1);
-    event ShieldedV3Burn(tag32 indexed pool, bytes32 indexed positionCommitment, bytes32 indexed actionNf, int32 tickLower, int32 tickUpper, uint128 liquidity, uint256 amount0, uint256 amount1);
-    event ShieldedV3Collect(tag32 indexed pool, bytes32 indexed positionCommitment, bytes32 indexed actionNf, bytes32 claimCommitment0, bytes32 claimCommitment1, uint128 amount0, uint128 amount1);
+    event ShieldedV3Mint(address indexed pool, bytes32 indexed positionCommitment, bytes32 indexed actionNf, int32 tickLower, int32 tickUpper, uint128 liquidity, uint256 amount0, uint256 amount1);
+    event ShieldedV3Burn(address indexed pool, bytes32 indexed positionCommitment, bytes32 indexed actionNf, int32 tickLower, int32 tickUpper, uint128 liquidity, uint256 amount0, uint256 amount1);
+    event ShieldedV3Collect(address indexed pool, bytes32 indexed positionCommitment, bytes32 indexed actionNf, bytes32 claimCommitment0, bytes32 claimCommitment1, uint128 amount0, uint128 amount1);
 
     constructor(uint64 _chainId, bytes32 _genesisHash) {
         require(_chainId > 0, "V3PM: zero chainId");
@@ -57,7 +57,7 @@ contract FortSwapV3ShieldedPositionManager is IFRC165 {
         require(domainSeparator != bytes32(0) && domainSep == domainSeparator, "V3PM: domain mismatch");
         require(block.timestamp <= deadlineMs, "V3PM: expired");
         require(rangeData.length == 40 && rangeHash == crypto.poseidon2(rangeData), "V3PM: rangeHash");
-        (tag32 pool, int32 tickLower, int32 tickUpper) = abi.decode(rangeData, (tag32, int32, int32));
+        (address pool, int32 tickLower, int32 tickUpper) = abi.decode(rangeData, (address, int32, int32));
         require(!isActionNullified[actionNf], "V3PM: nf used");
         isActionNullified[actionNf] = true;
 
@@ -93,7 +93,7 @@ contract FortSwapV3ShieldedPositionManager is IFRC165 {
         require(domainSeparator != bytes32(0) && domainSep == domainSeparator, "V3PM: domain mismatch");
         require(block.timestamp <= deadlineMs, "V3PM: expired");
         require(rangeData.length == 40 && rangeHash == crypto.poseidon2(rangeData), "V3PM: rangeHash");
-        (tag32 pool, int32 tickLower, int32 tickUpper) = abi.decode(rangeData, (tag32, int32, int32));
+        (address pool, int32 tickLower, int32 tickUpper) = abi.decode(rangeData, (address, int32, int32));
         require(!isActionNullified[actionNf], "V3PM: nf used");
         isActionNullified[actionNf] = true;
 
@@ -132,7 +132,7 @@ contract FortSwapV3ShieldedPositionManager is IFRC165 {
         require(domainSeparator != bytes32(0) && domainSep == domainSeparator, "V3PM: domain mismatch");
         require(block.timestamp <= deadlineMs, "V3PM: expired");
         require(rangeData.length == 40 && rangeHash == crypto.poseidon2(rangeData), "V3PM: rangeHash");
-        (tag32 pool, int32 tickLower, int32 tickUpper) = abi.decode(rangeData, (tag32, int32, int32));
+        (address pool, int32 tickLower, int32 tickUpper) = abi.decode(rangeData, (address, int32, int32));
         require(!isActionNullified[actionNf], "V3PM: nf used");
         isActionNullified[actionNf] = true;
 

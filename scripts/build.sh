@@ -2,8 +2,8 @@
 set -euo pipefail
 
 MIN_FORC_MAJOR=0
-MIN_FORC_MINOR=8
-MIN_FORC_PATCH=9
+MIN_FORC_MINOR=9
+MIN_FORC_PATCH=4
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 FORC_BIN="${FORC:-forc}"
@@ -16,7 +16,7 @@ if ! command -v "$FORC_BIN" >/dev/null 2>&1; then
   fi
 fi
 
-# Enforce minimum forc version (>= 0.8.9) required for `noteset`, `external shielded`, `custody.emitSealedOutput` (WFORT), and v0.8.9 hardening.
+# Enforce minimum forc version (>= 0.9.4) required for native `tag40`/`bytes40`/`address`, `noteset`, `external shielded`, and `custody.emitSealedOutput` (WFORT).
 FORC_VER_RAW="$("$FORC_BIN" --version 2>&1 | head -n 1 || true)"
 FORC_SEMVER="$(echo "$FORC_VER_RAW" | sed -E 's/^[^0-9]*([0-9]+\.[0-9]+\.[0-9]+).*$/\1/')"
 if [[ ! "$FORC_SEMVER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then

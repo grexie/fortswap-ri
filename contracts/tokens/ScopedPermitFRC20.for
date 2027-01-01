@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma forlica ^0.8.0;
+pragma forlica ^0.9.0;
 
 import "../interfaces/IFRC165.for";
 import "../interfaces/IFRC20.for";
@@ -35,12 +35,12 @@ contract ScopedPermitFRC20 is IFRC20, IFRC20Push, IFRC2634ScopedPermit, IFRC165 
     bytes32 public genesisHash;
     bytes32 public domainSeparator;
 
-    mapping(tag32 => uint256) private balances;
-    mapping(tag32 => mapping(tag32 => uint256)) private allowances;
+    mapping(tag40 => uint256) private balances;
+    mapping(tag40 => mapping(tag40 => uint256)) private allowances;
     mapping(bytes32 => bool) private usedPermitNullifiers;
 
-    event Transfer(tag32 indexed from, tag32 indexed to, uint256 value);
-    event Approval(tag32 indexed owner, tag32 indexed spender, uint256 value);
+    event Transfer(tag40 indexed from, tag40 indexed to, uint256 value);
+    event Approval(tag40 indexed owner, tag40 indexed spender, uint256 value);
 
     constructor(
         string memory _name,
@@ -48,7 +48,7 @@ contract ScopedPermitFRC20 is IFRC20, IFRC20Push, IFRC2634ScopedPermit, IFRC165 
         uint8 _decimals,
         string memory _iconUrl,
         uint256 _initialSupply,
-        tag32 _initialHolder,
+        tag40 _initialHolder,
         uint64 _chainId,
         bytes32 _genesisHash
     ) {
@@ -67,18 +67,18 @@ contract ScopedPermitFRC20 is IFRC20, IFRC20Push, IFRC2634ScopedPermit, IFRC165 
         );
         domainSeparator = crypto.poseidon2Compress(baseDom, genDigest);
         if (_initialSupply > 0) {
-            require(_initialHolder != tag32(0), "FRC20Permit: zero holder");
+            require(_initialHolder != tag40(0), "FRC20Permit: zero holder");
             totalSupply = _initialSupply;
             balances[_initialHolder] = _initialSupply;
-            emit Transfer(tag32(0), _initialHolder, _initialSupply);
+            emit Transfer(tag40(0), _initialHolder, _initialSupply);
         }
     }
 
-    function balanceOf(tag32 account) external view returns (uint256) {
+    function balanceOf(tag40 account) external view returns (uint256) {
         return balances[account];
     }
 
-    function allowance(tag32 owner, tag32 spender) external view returns (uint256) {
+    function allowance(tag40 owner, tag40 spender) external view returns (uint256) {
         return allowances[owner][spender];
     }
 
@@ -86,9 +86,9 @@ contract ScopedPermitFRC20 is IFRC20, IFRC20Push, IFRC2634ScopedPermit, IFRC165 
         return usedPermitNullifiers[permitNf];
     }
 
-    function transfer(tag32 to, uint256 amount) external returns (bool) {
-        require(to != tag32(0), "FRC20Permit: zero recipient");
-        tag32 from = msg.sender;
+    function transfer(tag40 to, uint256 amount) external returns (bool) {
+        require(to != tag40(0), "FRC20Permit: zero recipient");
+        tag40 from = msg.sender;
         require(balances[from] >= amount, "FRC20Permit: insufficient balance");
         balances[from] -= amount;
         balances[to] += amount;
@@ -96,15 +96,15 @@ contract ScopedPermitFRC20 is IFRC20, IFRC20Push, IFRC2634ScopedPermit, IFRC165 
         return true;
     }
 
-    function approve(tag32 spender, uint256 amount) external returns (bool) {
-        require(spender != tag32(0), "FRC20Permit: zero spender");
+    function approve(tag40 spender, uint256 amount) external returns (bool) {
+        require(spender != tag40(0), "FRC20Permit: zero spender");
         allowances[msg.sender][spender] = amount;
         emit Approval(msg.sender, spender, amount);
         return true;
     }
 
-    function transferFrom(tag32 from, tag32 to, uint256 amount) external returns (bool) {
-        require(to != tag32(0), "FRC20Permit: zero recipient");
+    function transferFrom(tag40 from, tag40 to, uint256 amount) external returns (bool) {
+        require(to != tag40(0), "FRC20Permit: zero recipient");
         uint256 cur = allowances[from][msg.sender];
         require(cur >= amount, "FRC20Permit: insufficient allowance");
         require(balances[from] >= amount, "FRC20Permit: insufficient balance");
@@ -115,14 +115,15 @@ contract ScopedPermitFRC20 is IFRC20, IFRC20Push, IFRC2634ScopedPermit, IFRC165 
         return true;
     }
 
-    function transferAndCall(tag32 to, uint256 amount, bytes memory data) external returns (bool) {
-        require(to != tag32(0), "FRC20Permit: zero recipient");
-        tag32 from = msg.sender;
+    function transferAndCall(address to, uint256 amount, bytes memory data) external returns (bool) {
+        require(to != address(0), "FRC20Permit: zero recipient");
+        tag40 from = msg.sender;
+        tag40 toTag = tag40.forSelf(to);
         require(balances[from] >= amount, "FRC20Permit: insufficient balance");
         balances[from] -= amount;
-        balances[to] += amount;
-        emit Transfer(from, to, amount);
-        bytes4 magic = IFRC20Receiver(to).onFRC20Received(from, amount, data);
+        balances[toTag] += amount;
+        emit Transfer(from, toTag, amount);
+        bytes4 magic = IFRC20Receiver(to).onFRC20Received(bytes40(from), amount, data);
         require(magic == FRC20_RECEIVER_OK, "FRC20Permit: receiver rejected");
         return true;
     }
@@ -138,7 +139,7 @@ contract ScopedPermitFRC20 is IFRC20, IFRC20Push, IFRC2634ScopedPermit, IFRC165 
         private bytes32 permitNonce,
         private uint128 remainingCap,
         bytes32 tokenOwnerTag,
-        tag32 spender,
+        address spender,
         bytes32 spenderHash,
         bytes32 operationHash,
         bytes32 genesisDigest,
@@ -175,24 +176,25 @@ contract ScopedPermitFRC20 is IFRC20, IFRC20Push, IFRC2634ScopedPermit, IFRC165 
         require(domainSeparator != bytes32(0) && domainSep == domainSeparator, "FRC2634: domain mismatch");
         require(genesisDigest == crypto.poseidon2(genesisHash), "FRC2634: genesis mismatch");
         require(assetHash == crypto.poseidon2(this.address), "FRC2634: asset mismatch");
-        require(spender != tag32(0), "FRC2634: zero spender");
+        require(spender != address(0), "FRC2634: zero spender");
         require(spenderHash == crypto.poseidon2(spender), "FRC2634: spender mismatch");
         require(operationHash == crypto.poseidon2(callbackData), "FRC2634: operationHash mismatch");
         require(block.timestamp <= expiryMs, "FRC2634: permit expired");
         require(amount > 0 && amount <= maxAmount, "FRC2634: invalid amount");
         require(!usedPermitNullifiers[permitNf], "FRC2634: permit already consumed");
 
-        tag32 owner = tag32(tokenOwnerTag);
+        tag40 owner = tag40.forSelf(tokenOwnerTag);
+        tag40 spenderTag = tag40.forSelf(spender);
         require(balances[owner] >= uint256(amount), "FRC2634: insufficient balance");
 
         usedPermitNullifiers[permitNf] = true;
         balances[owner] -= uint256(amount);
-        balances[spender] += uint256(amount);
-        emit Transfer(owner, spender, uint256(amount));
+        balances[spenderTag] += uint256(amount);
+        emit Transfer(owner, spenderTag, uint256(amount));
         emit ScopedPermitConsumed(permitNf, tokenOwnerTag, spender, amount, operationHash);
 
         if (callbackData.length > 0) {
-            bytes4 magic = IFRC20Receiver(spender).onFRC20Received(owner, uint256(amount), callbackData);
+            bytes4 magic = IFRC20Receiver(spender).onFRC20Received(bytes40(owner), uint256(amount), callbackData);
             require(magic == FRC20_RECEIVER_OK, "FRC2634: spender callback rejected");
         }
         return true;

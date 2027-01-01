@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma forlica ^0.8.0;
+pragma forlica ^0.9.0;
 
 import "../interfaces/IFRC165.for";
 import "../interfaces/IFRC20.for";
@@ -8,10 +8,10 @@ import "../interfaces/IFortSwapVault.for";
 
 /// @title ShieldedAssetVault — Unified FIP-114 Level 2 Multi-Asset Shielded Settlement & ERC-6909 Vault
 /// @notice Enables FortSwap V2, V3, and V4 to trade ANY pair of:
-///         - KIND_FRC20        (1): Any FRC-20 token (`0xb03c3088`, including `WFORT` for native FORT)
+///         - KIND_FRC20        (1): Any FRC-20 token (`0x4b0d7034`, including `WFORT` for native FORT)
 ///                                  with balance-delta verification
 ///         - KIND_FRC34_ESCROW (2): Any permissionless escrow-capable FRC-34 token (`IFRC34Escrow`)
-///         Native FORT (`tag32(0)`) MUST be wrapped through immutable `WFORT` before entering the Vault.
+///         Native FORT (`address(0)`) MUST be wrapped through immutable `WFORT` before entering the Vault.
 ///         Unmodified legacy FRC-34 tokens (`KIND_FRC34_LEGACY = 3`) are accurately detected by `assetKind()`
 ///         and rejected on custody entry/exit so the Vault remains 100% trustless with zero steward keys.
 ///
@@ -35,16 +35,16 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
     mapping(bytes32 => bool) private seenNotes;
 
     /// Asset classification cache (0 = Native FORT, 1 = FRC20, 2 = FRC34Escrow, 3 = FRC34Legacy).
-    mapping(tag32 => uint8) private detectedKind;
-    mapping(tag32 => bool) private kindInitialized;
+    mapping(address => uint8) private detectedKind;
+    mapping(address => bool) private kindInitialized;
 
     /// Tracked custody totals for balance-delta settlement on FRC34Escrow & FRC20 push tokens.
-    mapping(tag32 => uint128) private trackedEscrow;
-    mapping(tag32 => uint256) private trackedFrc20Balance;
+    mapping(address => uint128) private trackedEscrow;
+    mapping(address => uint256) private trackedFrc20Balance;
     /// Per-pool / per-router credited vault balances (strictly conserved against underlying custody).
-    mapping(tag32 => mapping(tag32 => uint128)) public poolBalance;
+    mapping(address => mapping(address => uint128)) public poolBalance;
     /// Intent-bound pool funding keyed by `bk = poseidon2Compress(poseidon2Compress(poseidon2(pool), poseidon2(asset)), intentHash)`.
-    /// Single-use per `bk` (`boundUsed[bk]`), and refunds open strictly under `fromPool = tag32(bk)` so
+    /// Single-use per `bk` (`boundUsed[bk]`), and refunds open strictly under `fromPool = address(bk)` so
     /// unrelated callers/tokens can never poison a depositor's `refundClaim` namespace.
     mapping(bytes32 => bool) private boundUsed;
     mapping(bytes32 => uint128) private boundAmt;
@@ -52,17 +52,17 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
     mapping(bytes32 => uint64) private boundExp;
 
     /// 1-to-1 unique shielded payout claims scoped by `sha3(abi.encode(fromPool, asset, claimCommitment))`.
-    mapping(bytes32 => tag32) private claimAss;
+    mapping(bytes32 => address) private claimAss;
     mapping(bytes32 => uint128) private claimAmt;
     mapping(bytes32 => bool) private claimUsed;
 
-    event AssetRegistered(tag32 indexed asset, uint8 kind);
-    event ShieldedDeposited(tag32 indexed asset, bytes32 outCm0, bytes32 outCm1, uint128 amount, bytes32 auxHash, bytes encryptedNotes);
+    event AssetRegistered(address indexed asset, uint8 kind);
+    event ShieldedDeposited(address indexed asset, bytes32 outCm0, bytes32 outCm1, uint128 amount, bytes32 auxHash, bytes encryptedNotes);
     event ShieldedNoteTransferred(bytes32 indexed assetHash, bytes32 indexed nf0, bytes32 indexed nf1, bytes32 outCm0, bytes32 outCm1, bytes32 auxHash, bytes encryptedNotes);
-    event ShieldedPoolFunded(tag32 indexed pool, tag32 indexed asset, bytes32 indexed nf0, bytes32 nf1, bytes32 changeCm, uint128 amount, bytes32 auxHash, bytes encryptedNotes);
-    event ShieldedClaimOpened(tag32 indexed pool, tag32 indexed asset, bytes32 indexed claimCommitment, uint128 amount);
-    event ShieldedClaimMinted(bytes32 indexed claimCommitment, bytes32 indexed claimNf, tag32 indexed asset, bytes32 outCm0, bytes32 outCm1, uint128 amount, bytes32 auxHash, bytes encryptedNotes);
-    event ShieldedWithdrawn(tag32 indexed asset, bytes32 indexed nf0, bytes32 indexed nf1, bytes32 changeCm, uint128 amount, bytes32 auxHash, bytes encryptedNotes);
+    event ShieldedPoolFunded(address indexed pool, address indexed asset, bytes32 indexed nf0, bytes32 nf1, bytes32 changeCm, uint128 amount, bytes32 auxHash, bytes encryptedNotes);
+    event ShieldedClaimOpened(address indexed pool, address indexed asset, bytes32 indexed claimCommitment, uint128 amount);
+    event ShieldedClaimMinted(bytes32 indexed claimCommitment, bytes32 indexed claimNf, address indexed asset, bytes32 outCm0, bytes32 outCm1, uint128 amount, bytes32 auxHash, bytes encryptedNotes);
+    event ShieldedWithdrawn(address indexed asset, bytes32 indexed nf0, bytes32 indexed nf1, bytes32 changeCm, uint128 amount, bytes32 auxHash, bytes encryptedNotes);
 
     function _enter() internal {
         require(_unlocked == 1, "Vault: reentrant");
@@ -107,8 +107,8 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
         return notes.isNullified(nullifier);
     }
 
-    function assetKind(tag32 asset) external view returns (uint8) {
-        if (asset == tag32(0)) {
+    function assetKind(address asset) external view returns (uint8) {
+        if (asset == address(0)) {
             return KIND_NATIVE_FORT;
         }
         if (kindInitialized[asset]) {
@@ -117,8 +117,8 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
         return _probeAssetKind(asset);
     }
 
-    function _probeAssetKind(tag32 asset) internal view returns (uint8) {
-        if (asset == tag32(0)) {
+    function _probeAssetKind(address asset) internal view returns (uint8) {
+        if (asset == address(0)) {
             return KIND_NATIVE_FORT;
         }
         try IFRC165(asset).supportsInterface(type(IFRC34Escrow).interfaceId) returns (bool isEscrow) {
@@ -134,8 +134,8 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
         return KIND_FRC20;
     }
 
-    function _resolveKind(tag32 asset) internal returns (uint8) {
-        if (asset == tag32(0)) {
+    function _resolveKind(address asset) internal returns (uint8) {
+        if (asset == address(0)) {
             return KIND_NATIVE_FORT;
         }
         if (kindInitialized[asset]) {
@@ -148,8 +148,8 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
         return k;
     }
 
-    function _pullFrc20From(tag32 asset, tag32 ownerTag, uint128 amount) internal {
-        require(ownerTag != tag32(0), "Vault: zero ownerTag");
+    function _pullFrc20From(address asset, bytes40 ownerTag, uint128 amount) internal {
+        require(ownerTag != bytes40(0), "Vault: zero ownerTag");
         uint256 beforeBal = IFRC20(asset).balanceOf(this.address);
         bool ok = IFRC20(asset).transferFrom(ownerTag, this.address, uint256(amount));
         require(ok, "Vault: FRC20 transferFrom failed");
@@ -162,12 +162,12 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
         return true;
     }
 
-    function _pullUnderlying(tag32 asset, uint8 kind, uint128 amount) internal {
+    function _pullUnderlying(address asset, uint8 kind, uint128 amount) internal {
         require(amount > 0, "Vault: zero amount");
         if (kind == KIND_NATIVE_FORT) {
             revert("Vault: wrap native FORT via WFORT");
         } else if (kind == KIND_FRC20) {
-            _pullFrc20From(asset, msg.sender, amount);
+            _pullFrc20From(asset, tag40.forContract(address(msg.sender), asset), amount);
         } else if (kind == KIND_FRC34_ESCROW) {
             revert("Vault: use commitment-bound FRC34 escrow deposit");
         } else {
@@ -175,14 +175,14 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
         }
     }
 
-    function _boundKey(tag32 pool, tag32 asset, bytes32 intentHash) internal pure returns (bytes32) {
+    function _boundKey(address pool, address asset, bytes32 intentHash) internal pure returns (bytes32) {
         return crypto.poseidon2Compress(
             crypto.poseidon2Compress(crypto.poseidon2(pool), crypto.poseidon2(asset)),
             intentHash
         );
     }
 
-    function _claimKey(tag32 fromPool, tag32 asset, bytes32 claimCommitment) internal pure returns (bytes32) {
+    function _claimKey(address fromPool, address asset, bytes32 claimCommitment) internal pure returns (bytes32) {
         return sha3(abi.encode(fromPool, asset, claimCommitment));
     }
 
@@ -224,23 +224,23 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
         notes.insert(changeCm);
     }
 
-    function boundFundingKey(tag32 pool, tag32 asset, bytes32 intentHash) external pure returns (bytes32) {
+    function boundFundingKey(address pool, address asset, bytes32 intentHash) external pure returns (bytes32) {
         return _boundKey(pool, asset, intentHash);
     }
 
-    function boundPoolFunding(tag32 pool, tag32 asset, bytes32 intentHash) external view returns (uint128) {
+    function boundPoolFunding(address pool, address asset, bytes32 intentHash) external view returns (uint128) {
         return boundAmt[_boundKey(pool, asset, intentHash)];
     }
 
-    function claimAmount(tag32 fromPool, tag32 asset, bytes32 claimCommitment) external view returns (uint128) {
+    function claimAmount(address fromPool, address asset, bytes32 claimCommitment) external view returns (uint128) {
         return claimAmt[_claimKey(fromPool, asset, claimCommitment)];
     }
 
-    function claimAsset(tag32 fromPool, tag32 asset, bytes32 claimCommitment) external view returns (tag32) {
+    function claimAsset(address fromPool, address asset, bytes32 claimCommitment) external view returns (address) {
         return claimAss[_claimKey(fromPool, asset, claimCommitment)];
     }
 
-    function _openClaim(tag32 fromPool, tag32 asset, bytes32 claimCommitment, uint128 amount) internal {
+    function _openClaim(address fromPool, address asset, bytes32 claimCommitment, uint128 amount) internal {
         require(claimCommitment != bytes32(0) && amount > 0, "Vault: bad claim");
         bytes32 ck = _claimKey(fromPool, asset, claimCommitment);
         if (claimUsed[ck]) {
@@ -255,29 +255,29 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
     }
 
     function _creditBoundFunding(
-        tag32 pool,
-        tag32 asset,
+        address pool,
+        address asset,
         bytes32 intentHash,
         bytes32 refundClaim,
         uint64 refundAfterMs,
         uint128 amount
     ) internal {
-        require(pool != tag32(0) && intentHash != bytes32(0) && refundClaim != bytes32(0), "Vault: bad bound");
+        require(pool != address(0) && intentHash != bytes32(0) && refundClaim != bytes32(0), "Vault: bad bound");
         require(refundAfterMs > block.timestamp, "Vault: expired refund");
         bytes32 bk = _boundKey(pool, asset, intentHash);
         require(!boundUsed[bk] && boundAmt[bk] == 0, "Vault: bound used");
-        require(!claimUsed[_claimKey(tag32(bk), asset, refundClaim)], "Vault: refund used");
+        require(!claimUsed[_claimKey(address(bk), asset, refundClaim)], "Vault: refund used");
         boundUsed[bk] = true;
         boundAmt[bk] = amount;
         boundRef[bk] = refundClaim;
         boundExp[bk] = refundAfterMs;
     }
 
-    function _consumeEscrowReceipt(tag32 pool, tag32 asset, uint128 amount, bytes32 depositNonce) internal {
-        require(pool != tag32(0) && amount > 0, "Vault: bad escrow");
+    function _consumeEscrowReceipt(address pool, address asset, uint128 amount, bytes32 depositNonce) internal {
+        require(pool != address(0) && amount > 0, "Vault: bad escrow");
         require(_resolveKind(asset) == KIND_FRC34_ESCROW, "Vault: not FRC34Escrow");
         bytes32 depCommit = crypto.poseidon2Compress(
-            crypto.poseidon2Compress(crypto.poseidon2(pool), crypto.poseidon2(msg.sender)),
+            crypto.poseidon2Compress(crypto.poseidon2(pool), crypto.poseidon2(address(msg.sender))),
             depositNonce
         );
         require(IFRC34Escrow(asset).consumeEscrowDeposit(depCommit, amount), "Vault: escrow consume failed");
@@ -287,48 +287,48 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
     /// @notice Atomic push-deposit hook for `IFRC20Push.transferAndCall(vault, amount, data)`
     ///         (as well as `IWFORT.depositAndCall` and `IFRC2634ScopedPermit.consumeScopedPermitAndCall`).
     ///         Strictly requires the 104-byte intent-bound funding envelope (`SWAP-002`):
-    ///         - `104 B`: `abi.encode(tag32 targetPool, bytes32 intentHash, bytes32 refundClaim, uint64 refundAfterMs)`
+    ///         - `104 B`: `abi.encode(address targetPool, bytes32 intentHash, bytes32 refundClaim, uint64 refundAfterMs)`
     ///                    -> credits intent-bound `boundPoolFunding[targetPool][asset][intentHash]`
     ///         Legacy 32-byte unbound pool pushes are permanently rejected so pre-funded credit can
     ///         never be front-run or swept by third parties.
-    function onFRC20Received(tag32 from, uint256 amount, bytes memory data) external nonReentrant returns (bytes4) {
-        require(from != tag32(0), "Vault: zero sender");
+    function onFRC20Received(bytes40 from, uint256 amount, bytes memory data) external nonReentrant returns (bytes4) {
+        require(from != bytes40(0), "Vault: zero sender");
         require(amount > 0 && amount <= uint256(type(uint128).max), "Vault: invalid amount");
         require(data.length == 104, "Vault: bound funding requires 104B");
-        tag32 asset = msg.sender;
+        address asset = address(msg.sender);
         uint8 kind = _resolveKind(asset);
         require(kind == KIND_FRC20, "Vault: sender not FRC20");
         uint256 curBal = IFRC20(asset).balanceOf(this.address);
         require(curBal >= trackedFrc20Balance[asset] + amount, "Vault: FRC20 push delta mismatch");
         trackedFrc20Balance[asset] = curBal;
-        (tag32 bPool, bytes32 bIntent, bytes32 bRefund, uint64 bAfter) = abi.decode(
+        (address bPool, bytes32 bIntent, bytes32 bRefund, uint64 bAfter) = abi.decode(
             data,
-            (tag32, bytes32, bytes32, uint64)
+            (address, bytes32, bytes32, uint64)
         );
         _creditBoundFunding(bPool, asset, bIntent, bRefund, bAfter, uint128(amount));
         return FRC20_RECEIVER_OK;
     }
 
-    /// @notice Direct deposit of contract-owned FRC-20 into the calling router/pool's own vault credit (`pool == msg.sender`).
+    /// @notice Direct deposit of contract-owned FRC-20 into the calling router/pool's own vault credit (`pool == address(msg.sender)`).
     ///         For wallet-owned FRC-20 tokens (distinct per-contract scoped tags), use `onFRC20Received`
     ///         (push / FRC-2634 scoped permit) or `shieldDepositFRC20WithTagProof` + `shieldedFundPool`.
-    function depositDirectToPool(tag32 pool, tag32 asset, uint128 amount) external nonReentrant returns (bool) {
-        require(pool != tag32(0) && pool == msg.sender, "Vault: self-only direct");
+    function depositDirectToPool(address pool, address asset, uint128 amount) external nonReentrant returns (bool) {
+        require(pool != address(0) && pool == address(msg.sender), "Vault: self-only direct");
         uint8 kind = _resolveKind(asset);
         _pullUnderlying(asset, kind, amount);
         poolBalance[pool][asset] += amount;
         return true;
     }
 
-    /// @notice Depositor-bound direct pool funding from an `IFRC34Escrow` receipt (strictly `pool == msg.sender`, e.g. `FortSwapV2Router`).
+    /// @notice Depositor-bound direct pool funding from an `IFRC34Escrow` receipt (strictly `pool == address(msg.sender)`, e.g. `FortSwapV2Router`).
     ///         For 2-tx funding of external pools, use `depositDirectToPoolFRC34EscrowBound`.
     function depositDirectToPoolFRC34Escrow(
-        tag32 pool,
-        tag32 asset,
+        address pool,
+        address asset,
         uint128 amount,
         bytes32 depositNonce
     ) external nonReentrant returns (bool) {
-        require(pool == msg.sender, "Vault: use bound deposit");
+        require(pool == address(msg.sender), "Vault: use bound deposit");
         _consumeEscrowReceipt(pool, asset, amount, depositNonce);
         poolBalance[pool][asset] += amount;
         return true;
@@ -336,8 +336,8 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
 
     /// @notice Intent-bound direct pool funding from an `IFRC34Escrow` receipt (MEV-safe for 2-tx V2/V3/V4 funding).
     function depositDirectToPoolFRC34EscrowBound(
-        tag32 pool,
-        tag32 asset,
+        address pool,
+        address asset,
         uint128 amount,
         bytes32 depositNonce,
         bytes32 intentHash,
@@ -361,7 +361,7 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
         private bytes32 outStealth1,
         private bytes32 outBlind1,
         private uint128 valOut1,
-        tag32 asset,
+        address asset,
         bytes32 assetHash,
         bytes32 tokenOwnerTag,
         bytes32 domainSep,
@@ -392,7 +392,7 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
 
         require(_resolveKind(asset) == KIND_FRC20, "Vault: not FRC20");
         _markOut2(outCm0, outCm1);
-        _pullFrc20From(asset, tag32(tokenOwnerTag), amount);
+        _pullFrc20From(asset, tag40.forContract(tokenOwnerTag, asset), amount);
 
         _insert2(outCm0, outCm1);
         emit ShieldedDeposited(asset, outCm0, outCm1, amount, auxHash, encryptedNotes);
@@ -412,7 +412,7 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
         private bytes32 outStealth1,
         private bytes32 outBlind1,
         private uint128 valOut1,
-        tag32 asset,
+        address asset,
         bytes32 assetHash,
         bytes32 domainSep,
         bytes32 depositCommitment,
@@ -452,11 +452,11 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
     }
 
     /// @notice Target pool/router consumes intent-bound funding for `intentHash`.
-    ///         If `requiredAmount == type(uint128).max`, consumes 100% into `poolBalance[msg.sender][asset]`
+    ///         If `requiredAmount == type(uint128).max`, consumes 100% into `poolBalance[address(msg.sender)][asset]`
     ///         and returns the consumed amount. Otherwise consumes exact `requiredAmount` and refunds any
     ///         `(funded - requiredAmount)` surplus into the depositor's pre-bound Vault claim (returns refund).
-    function consumeBoundFunding(tag32 asset, bytes32 intentHash, uint128 requiredAmount) external nonReentrant returns (uint128) {
-        tag32 target = msg.sender;
+    function consumeBoundFunding(address asset, bytes32 intentHash, uint128 requiredAmount) external nonReentrant returns (uint128) {
+        address target = address(msg.sender);
         bytes32 bk = _boundKey(target, asset, intentHash);
         uint128 funded = boundAmt[bk];
         if (funded == 0 && (requiredAmount == 0 || requiredAmount == type(uint128).max)) {
@@ -477,14 +477,14 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
         }
         uint128 refundAmount = funded - requiredAmount;
         if (refundAmount > 0) {
-            _openClaim(tag32(bk), asset, rClaim, refundAmount);
+            _openClaim(address(bk), asset, rClaim, refundAmount);
         }
         return refundAmount;
     }
 
     /// @notice Permissionlessly refunds expired unconsumed bound funding into the depositor's pre-bound Vault claim
-    ///         scoped strictly under `fromPool = tag32(boundFundingKey(target, asset, intentHash))`.
-    function refundExpiredBoundFunding(tag32 target, tag32 asset, bytes32 intentHash) external nonReentrant returns (uint128 refunded) {
+    ///         scoped strictly under `fromPool = address(boundFundingKey(target, asset, intentHash))`.
+    function refundExpiredBoundFunding(address target, address asset, bytes32 intentHash) external nonReentrant returns (uint128 refunded) {
         bytes32 bk = _boundKey(target, asset, intentHash);
         refunded = boundAmt[bk];
         require(refunded > 0 && block.timestamp > boundExp[bk], "Vault: refund locked");
@@ -492,14 +492,14 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
         boundAmt[bk] = 0;
         boundRef[bk] = bytes32(0);
         boundExp[bk] = 0;
-        _openClaim(tag32(bk), asset, rClaim, refunded);
+        _openClaim(address(bk), asset, rClaim, refunded);
     }
 
-    /// @notice Moves credited vault balance from calling pool/router (`msg.sender`) to another pool/router.
-    function poolTransferCredit(tag32 asset, tag32 toPool, uint128 amount) external nonReentrant returns (bool) {
-        require(toPool != tag32(0), "Vault: zero toPool");
+    /// @notice Moves credited vault balance from calling pool/router (`address(msg.sender)`) to another pool/router.
+    function poolTransferCredit(address asset, address toPool, uint128 amount) external nonReentrant returns (bool) {
+        require(toPool != address(0), "Vault: zero toPool");
         require(amount > 0, "Vault: zero amount");
-        tag32 fromPool = msg.sender;
+        address fromPool = address(msg.sender);
         require(poolBalance[fromPool][asset] >= amount, "Vault: insufficient pool credit");
         poolBalance[fromPool][asset] -= amount;
         poolBalance[toPool][asset] += amount;
@@ -507,21 +507,21 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
     }
 
     /// @notice Pool converts credited vault balance into a 1-to-1 unlinkable shielded payout claim
-    ///         scoped strictly under `(msg.sender, claimCommitment)`.
-    function poolEmitShieldedClaim(tag32 asset, bytes32 claimCommitment, uint128 amount) external nonReentrant returns (bool) {
-        tag32 fromPool = msg.sender;
+    ///         scoped strictly under `(address(msg.sender), claimCommitment)`.
+    function poolEmitShieldedClaim(address asset, bytes32 claimCommitment, uint128 amount) external nonReentrant returns (bool) {
+        address fromPool = address(msg.sender);
         require(poolBalance[fromPool][asset] >= amount, "Vault: insufficient pool credit");
         poolBalance[fromPool][asset] -= amount;
         _openClaim(fromPool, asset, claimCommitment, amount);
         return true;
     }
 
-    /// @notice Pool disburses credited vault balance directly to an FRC-20 tag or an opted-in
-    ///         `IFRC34EscrowReceiver` contract (rejects self-disburse and bare wallet tags for FRC-34).
-    function poolDisburseDirect(tag32 asset, tag32 recipient, uint128 amount) external nonReentrant returns (bool) {
-        require(recipient != tag32(0) && recipient != this.address, "Vault: invalid recipient");
+    /// @notice Pool disburses credited vault balance directly to an FRC-20 `tag40` (passed as `bytes40`,
+    ///         checksum-verified by the asset contract) or an opted-in `IFRC34EscrowReceiver` contract.
+    function poolDisburseDirect(address asset, bytes40 recipient, uint128 amount) external nonReentrant returns (bool) {
+        require(recipient != bytes40(0) && address(recipient) != this.address, "Vault: invalid recipient");
         require(amount > 0, "Vault: zero amount");
-        tag32 fromPool = msg.sender;
+        address fromPool = address(msg.sender);
         require(poolBalance[fromPool][asset] >= amount, "Vault: insufficient pool credit");
         uint8 kind = _resolveKind(asset);
         poolBalance[fromPool][asset] -= amount;
@@ -530,13 +530,14 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
             require(ok20, "Vault: FRC20 transfer failed");
             trackedFrc20Balance[asset] = IFRC20(asset).balanceOf(this.address);
         } else if (kind == KIND_FRC34_ESCROW) {
+            address recv = address(recipient);
             bool optedIn = false;
-            try IFRC34EscrowReceiver(recipient).acceptsFRC34Escrow() returns (bool ok) {
+            try IFRC34EscrowReceiver(recv).acceptsFRC34Escrow() returns (bool ok) {
                 optedIn = ok;
             } catch {}
             require(optedIn, "Vault: FRC34 recipient must opt in");
             trackedEscrow[asset] -= amount;
-            bool ok34 = IFRC34Escrow(asset).transferEscrow(recipient, amount);
+            bool ok34 = IFRC34Escrow(asset).transferEscrow(recv, amount);
             require(ok34, "Vault: FRC34 escrow transfer failed");
         } else {
             revert("Vault: direct disburse requires FRC20 or FRC34Escrow");
@@ -546,18 +547,18 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
 
     /// @notice Shorter exit for FRC-34Escrow: opens an escrow claim directly on the token contract
     ///         without an intermediate Vault note (linkable to the swap/burn tx; use `poolEmitShieldedClaim`
-    ///         for stronger unlinkability via Vault notes). For FRC-20 legs, transfers directly to
-    ///         `tag32(tokenClaimCommitment)` so mixed FRC-20/FRC-34 pairs settle in one call.
-    function poolDisburseToClaim(tag32 asset, bytes32 tokenClaimCommitment, uint128 amount) external nonReentrant returns (bool) {
+    ///         for stronger unlinkability via Vault notes). For FRC-20 legs, derives `tag40.forContract(tokenClaimCommitment, asset)`
+    ///         so mixed FRC-20/FRC-34 pairs settle in one call.
+    function poolDisburseToClaim(address asset, bytes32 tokenClaimCommitment, uint128 amount) external nonReentrant returns (bool) {
         require(tokenClaimCommitment != bytes32(0), "Vault: zero claim");
         require(amount > 0, "Vault: zero amount");
-        tag32 fromPool = msg.sender;
+        address fromPool = address(msg.sender);
         require(poolBalance[fromPool][asset] >= amount, "Vault: insufficient pool credit");
         uint8 kind = _resolveKind(asset);
         poolBalance[fromPool][asset] -= amount;
         if (kind == KIND_FRC20) {
-            require(tag32(tokenClaimCommitment) != this.address, "Vault: self disburse");
-            bool ok20 = IFRC20(asset).transfer(tag32(tokenClaimCommitment), uint256(amount));
+            require(address(tokenClaimCommitment) != this.address, "Vault: self disburse");
+            bool ok20 = IFRC20(asset).transfer(tag40.forContract(tokenClaimCommitment, asset), uint256(amount));
             require(ok20, "Vault: FRC20 transfer failed");
             trackedFrc20Balance[asset] = IFRC20(asset).balanceOf(this.address);
         } else if (kind == KIND_FRC34_ESCROW) {
@@ -578,7 +579,7 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
         private bytes32 outStealth1,
         private bytes32 outBlind1,
         private uint128 valOut1,
-        tag32 asset,
+        address asset,
         bytes32 assetHash,
         bytes32 domainSep,
         uint128 amount,
@@ -694,9 +695,9 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
         private bytes32 changeStealth,
         private bytes32 changeBlind,
         private uint128 valChange,
-        tag32 pool,
+        address pool,
         bytes32 poolHash,
-        tag32 asset,
+        address asset,
         bytes32 assetHash,
         bytes32 domainSep,
         bytes32 anchorRoot,
@@ -742,7 +743,7 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
         _enter();
         require(auxHash == crypto.poseidon2(encryptedNotes), "Vault: aux");
         _checkSpend1(domainSep, anchorRoot, nf0, nf1, changeCm);
-        require(pool != tag32(0) && poolHash == crypto.poseidon2(pool), "Vault: pool");
+        require(pool != address(0) && poolHash == crypto.poseidon2(pool), "Vault: pool");
         require(assetHash == crypto.poseidon2(asset) && amount > 0, "Vault: asset/amt");
 
         _spendAndInsert1(nf0, nf1, changeCm);
@@ -763,9 +764,9 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
         private bytes32 outStealth1,
         private bytes32 outBlind1,
         private uint128 valOut1,
-        tag32 fromPool,
+        address fromPool,
         bytes32 fromPoolHash,
-        tag32 asset,
+        address asset,
         bytes32 domainSep,
         bytes32 assetHash,
         bytes32 claimCommitment,
@@ -791,8 +792,8 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
         _enter();
         require(auxHash == crypto.poseidon2(encryptedNotes), "Vault: aux");
         _checkOut2(domainSep, outCm0, outCm1);
-        require(fromPool != tag32(0) && fromPoolHash == crypto.poseidon2(fromPool), "Vault: pool");
-        require(asset != tag32(0) && assetHash == crypto.poseidon2(asset), "Vault: asset");
+        require(fromPool != address(0) && fromPoolHash == crypto.poseidon2(fromPool), "Vault: pool");
+        require(asset != address(0) && assetHash == crypto.poseidon2(asset), "Vault: asset");
         bytes32 ck = _claimKey(fromPool, asset, claimCommitment);
         uint128 owed = claimAmt[ck];
         require(owed > 0 && owed == amount && claimAss[ck] == asset, "Vault: claim");
@@ -806,7 +807,7 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
         return true;
     }
 
-    /// @notice Withdraws shielded Vault notes back to underlying FRC-20 (`recipientOrClaim` = fresh tag32)
+    /// @notice Withdraws shielded Vault notes back to underlying FRC-20 (`recipientOrClaim` = raw 32-byte recipient tag)
     ///         or FRC-34Escrow (`recipientOrClaim` = fresh `claimCommitment` opened on the FRC-34 token!).
     function shieldedWithdraw(
         private bytes32 spendSk,
@@ -822,7 +823,7 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
         private bytes32 changeStealth,
         private bytes32 changeBlind,
         private uint128 valChange,
-        tag32 asset,
+        address asset,
         bytes32 assetHash,
         bytes32 recipientOrClaim,
         bytes32 recipientHash,
@@ -871,8 +872,8 @@ contract ShieldedAssetVault is IFortSwapVault, IFRC20Receiver, IFRC34EscrowRecei
 
         uint8 kind = _resolveKind(asset);
         if (kind == KIND_FRC20) {
-            require(tag32(recipientOrClaim) != this.address, "Vault: self withdraw");
-            bool okW20 = IFRC20(asset).transfer(tag32(recipientOrClaim), uint256(amount));
+            require(address(recipientOrClaim) != this.address, "Vault: self withdraw");
+            bool okW20 = IFRC20(asset).transfer(tag40.forContract(recipientOrClaim, asset), uint256(amount));
             require(okW20, "Vault: FRC20 withdraw failed");
             trackedFrc20Balance[asset] = IFRC20(asset).balanceOf(this.address);
         } else if (kind == KIND_FRC34_ESCROW) {

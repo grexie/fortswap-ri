@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma forlica ^0.8.0;
+pragma forlica ^0.9.0;
 
 import "../interfaces/IFRC165.for";
 import "../interfaces/IFortSwapV3.for";
@@ -10,23 +10,23 @@ import "../interfaces/IFortSwapV3.for";
 ///         - 500   = 5 bps  (0.05%), tickSpacing = 10
 ///         - 3000  = 30 bps (0.30%), tickSpacing = 60
 ///         - 10000 = 100 bps (1.00%), tickSpacing = 200
-///         Native FORT pairs MUST use immutable `WFORT` (raw `tag32(0)` is rejected).
+///         Native FORT pairs MUST use immutable `WFORT` (raw `address(0)` is rejected).
 contract FortSwapV3Factory is IFortSwapV3Factory, IFRC165 {
-    tag32 public owner;
-    tag32 public vault;
-    tag32 public poolImplementation;
+    tag40 public owner;
+    address public vault;
+    address public poolImplementation;
     uint64 public chainId;
 
     mapping(uint32 => int32) public feeAmountTickSpacing;
-    mapping(tag32 => mapping(tag32 => mapping(uint32 => tag32))) public getPool;
+    mapping(address => mapping(address => mapping(uint32 => address))) public getPool;
 
     event FeeAmountEnabled(uint32 indexed fee, int32 indexed tickSpacing);
-    event PoolCreated(tag32 indexed token0, tag32 indexed token1, uint32 indexed fee, int32 tickSpacing, tag32 pool);
+    event PoolCreated(address indexed token0, address indexed token1, uint32 indexed fee, int32 tickSpacing, address pool);
 
-    constructor(tag32 _owner, tag32 _vault, tag32 _poolImplementation, uint64 _chainId) {
-        require(_owner != tag32(0), "V3F: zero owner");
-        require(_vault != tag32(0), "V3F: zero vault");
-        require(_poolImplementation != tag32(0), "V3F: zero impl");
+    constructor(tag40 _owner, address _vault, address _poolImplementation, uint64 _chainId) {
+        require(_owner != tag40(0), "V3F: zero owner");
+        require(_vault != address(0), "V3F: zero vault");
+        require(_poolImplementation != address(0), "V3F: zero impl");
         require(_chainId > 0, "V3F: zero chainId");
         owner = _owner;
         vault = _vault;
@@ -48,12 +48,12 @@ contract FortSwapV3Factory is IFortSwapV3Factory, IFRC165 {
         emit FeeAmountEnabled(fee, tickSpacing);
     }
 
-    function createPool(tag32 tokenA, tag32 tokenB, uint32 fee) external returns (tag32 pool) {
+    function createPool(address tokenA, address tokenB, uint32 fee) external returns (address pool) {
         require(tokenA != tokenB, "V3F: identical");
         int32 spacing = feeAmountTickSpacing[fee];
         require(spacing > 0, "V3F: fee not enabled");
-        tag32 t0;
-        tag32 t1;
+        address t0;
+        address t1;
         if (uint256(tokenA) < uint256(tokenB)) {
             t0 = tokenA;
             t1 = tokenB;
@@ -61,8 +61,8 @@ contract FortSwapV3Factory is IFortSwapV3Factory, IFRC165 {
             t0 = tokenB;
             t1 = tokenA;
         }
-        require(t0 != tag32(0) && t1 != tag32(0), "V3F: USE_WFORT_FOR_NATIVE");
-        require(getPool[t0][t1][fee] == tag32(0), "V3F: pool exists");
+        require(t0 != address(0) && t1 != address(0), "V3F: USE_WFORT_FOR_NATIVE");
+        require(getPool[t0][t1][fee] == address(0), "V3F: pool exists");
 
         bytes32 salt = sha3(abi.encode(t0, t1, fee));
         bytes memory initPayload = bytes.concat(hex"00000000", abi.encode(vault, t0, t1, fee, spacing, chainId));

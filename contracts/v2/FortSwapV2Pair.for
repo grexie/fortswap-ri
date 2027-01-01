@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma forlica ^0.8.0;
+pragma forlica ^0.9.0;
 
 import "../interfaces/IFRC165.for";
 import "../interfaces/IFRC20.for";
@@ -20,10 +20,10 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC20Push, IFRC165 {
     uint256 private constant Q112 = 0x10000000000000000000000000000;
     bytes4 private constant FRC20_RECEIVER_OK = bytes4(0x150b7a02);
 
-    tag32 public factory;
-    tag32 public vault;
-    tag32 public token0;
-    tag32 public token1;
+    address public factory;
+    address public vault;
+    address public token0;
+    address public token1;
     bytes32 public genesisHash;
     bytes32 public domainSeparator;
 
@@ -36,8 +36,8 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC20Push, IFRC165 {
     uint256 public kLast;
 
     uint256 public totalSupply;
-    mapping(tag32 => uint256) public balanceOf;
-    mapping(tag32 => mapping(tag32 => uint256)) public allowance;
+    mapping(tag40 => uint256) public balanceOf;
+    mapping(tag40 => mapping(tag40 => uint256)) public allowance;
 
     /// Depth-20 KoalaBear Poseidon2 shielded LP note tree (`DOM_FS_LP_V2 = 0x46545303`).
     noteset private lpNotes;
@@ -45,16 +45,16 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC20Push, IFRC165 {
 
     uint8 private unlocked;
 
-    event Mint(tag32 indexed sender, uint256 amount0, uint256 amount1, uint256 liquidity);
+    event Mint(tag40 indexed sender, uint256 amount0, uint256 amount1, uint256 liquidity);
     event ShieldedMintLP(bytes32 outCm0, bytes32 outCm1, uint128 liquidity, uint256 amount0, uint256 amount1, bytes32 auxHash, bytes encryptedNotes);
     event ShieldedTransferLP(bytes32 indexed nf0, bytes32 indexed nf1, bytes32 outCm0, bytes32 outCm1, bytes32 auxHash, bytes encryptedNotes);
-    event Burn(tag32 indexed sender, uint256 amount0, uint256 amount1, tag32 indexed to);
+    event Burn(tag40 indexed sender, uint256 amount0, uint256 amount1, bytes40 indexed to);
     event ShieldedBurnLP(bytes32 indexed nf0, bytes32 indexed nf1, bytes32 changeCm, uint128 liquidityBurned, uint256 amount0, uint256 amount1, bytes32 claimCommitment0, bytes32 claimCommitment1, bytes32 auxHash, bytes encryptedNotes);
-    event Swap(tag32 indexed sender, uint256 amount0In, uint256 amount1In, uint256 amount0Out, uint256 amount1Out, tag32 indexed to);
+    event Swap(tag40 indexed sender, uint256 amount0In, uint256 amount1In, uint256 amount0Out, uint256 amount1Out, bytes40 indexed to);
     event ShieldedSwap(uint256 amount0In, uint256 amount1In, uint256 amount0Out, uint256 amount1Out, bytes32 claimCommitment0, bytes32 claimCommitment1);
     event Sync(uint128 reserve0, uint128 reserve1);
-    event Transfer(tag32 indexed from, tag32 indexed to, uint256 value);
-    event Approval(tag32 indexed owner, tag32 indexed spender, uint256 value);
+    event Transfer(tag40 indexed from, tag40 indexed to, uint256 value);
+    event Approval(tag40 indexed owner, tag40 indexed spender, uint256 value);
 
     modifier lock() {
         require(unlocked == 1, "V2: LOCKED");
@@ -63,8 +63,8 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC20Push, IFRC165 {
         unlocked = 1;
     }
 
-    constructor(tag32 _vault, tag32 _token0, tag32 _token1, uint64 _chainId, bytes32 _genesisHash) {
-        factory = msg.sender;
+    constructor(address _vault, address _token0, address _token1, uint64 _chainId, bytes32 _genesisHash) {
+        factory = address(msg.sender);
         vault = _vault;
         token0 = _token0;
         token1 = _token1;
@@ -100,14 +100,14 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC20Push, IFRC165 {
         return lpNotes.isNullified(nf);
     }
 
-    function approve(tag32 spender, uint256 value) external returns (bool) {
+    function approve(tag40 spender, uint256 value) external returns (bool) {
         allowance[msg.sender][spender] = value;
         emit Approval(msg.sender, spender, value);
         return true;
     }
 
-    function transfer(tag32 to, uint256 value) external returns (bool) {
-        require(to != tag32(0), "V2: zero to");
+    function transfer(tag40 to, uint256 value) external returns (bool) {
+        require(to != tag40(0), "V2: zero to");
         require(balanceOf[msg.sender] >= value, "V2: insufficient LP");
         balanceOf[msg.sender] -= value;
         balanceOf[to] += value;
@@ -115,8 +115,8 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC20Push, IFRC165 {
         return true;
     }
 
-    function transferFrom(tag32 from, tag32 to, uint256 value) external returns (bool) {
-        require(to != tag32(0), "V2: zero to");
+    function transferFrom(tag40 from, tag40 to, uint256 value) external returns (bool) {
+        require(to != tag40(0), "V2: zero to");
         require(allowance[from][msg.sender] >= value, "V2: insufficient allowance");
         require(balanceOf[from] >= value, "V2: insufficient LP");
         allowance[from][msg.sender] -= value;
@@ -126,14 +126,15 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC20Push, IFRC165 {
         return true;
     }
 
-    function transferAndCall(tag32 to, uint256 value, bytes memory data) external returns (bool) {
-        require(to != tag32(0), "V2: zero to");
-        tag32 from = msg.sender;
+    function transferAndCall(address to, uint256 value, bytes memory data) external returns (bool) {
+        require(to != address(0), "V2: zero to");
+        tag40 from = msg.sender;
+        tag40 toTag = tag40.forSelf(to);
         require(balanceOf[from] >= value, "V2: insufficient LP");
         balanceOf[from] -= value;
-        balanceOf[to] += value;
-        emit Transfer(from, to, value);
-        bytes4 magic = IFRC20Receiver(to).onFRC20Received(from, value, data);
+        balanceOf[toTag] += value;
+        emit Transfer(from, toTag, value);
+        bytes4 magic = IFRC20Receiver(to).onFRC20Received(bytes40(from), value, data);
         require(magic == FRC20_RECEIVER_OK, "V2: receiver rejected");
         return true;
     }
@@ -160,8 +161,8 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC20Push, IFRC165 {
     }
 
     function _mintFee(uint128 _reserve0, uint128 _reserve1) internal returns (bool feeOn) {
-        tag32 feeTo = IFortSwapV2Factory(factory).feeTo();
-        feeOn = feeTo != tag32(0);
+        address feeTo = IFortSwapV2Factory(factory).feeTo();
+        feeOn = feeTo != address(0);
         uint256 _kLast = kLast;
         if (feeOn) {
             if (_kLast != 0) {
@@ -172,9 +173,10 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC20Push, IFRC165 {
                     uint256 denominator = rootK * 5 + rootKLast;
                     uint256 liquidity = numerator / denominator;
                     if (liquidity > 0) {
+                        tag40 feeToTag = tag40.forSelf(feeTo);
                         totalSupply += liquidity;
-                        balanceOf[feeTo] += liquidity;
-                        emit Transfer(tag32(0), feeTo, liquidity);
+                        balanceOf[feeToTag] += liquidity;
+                        emit Transfer(tag40(0), feeToTag, liquidity);
                     }
                 }
             }
@@ -189,7 +191,7 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC20Push, IFRC165 {
             require(root > MINIMUM_LIQUIDITY, "V2: INSUFFICIENT_INITIAL_LIQUIDITY");
             liquidity = root - MINIMUM_LIQUIDITY;
             totalSupply += MINIMUM_LIQUIDITY;
-            balanceOf[tag32(0)] += MINIMUM_LIQUIDITY;
+            balanceOf[tag40(0)] += MINIMUM_LIQUIDITY;
         } else {
             liquidity = FixedPointMath.min(
                 FixedPointMath.mulDiv(amount0, totalSupply, uint256(_r0)),
@@ -200,10 +202,10 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC20Push, IFRC165 {
     }
 
     /// @notice Standard Uniswap V2 public LP mint using newly credited Vault balances or intent-bound funding
-    ///         (bound strictly to `(uint8(1), msg.sender, to)` so third parties cannot front-run partial mints).
-    function mint(tag32 to) external lock returns (uint256 liquidity) {
-        require(to != tag32(0), "V2: zero to");
-        _pullBoundFunding(crypto.poseidon2(abi.encode(uint8(1), msg.sender, to)));
+    ///         (bound strictly to `(uint8(1), bytes32(msg.sender), bytes32(to))` so third parties cannot front-run partial mints).
+    function mint(tag40 to) external lock returns (uint256 liquidity) {
+        require(to != tag40(0), "V2: zero to");
+        _pullBoundFunding(crypto.poseidon2(abi.encode(uint8(1), bytes32(msg.sender), bytes32(to))));
         uint128 _r0 = reserve0;
         uint128 _r1 = reserve1;
         uint256 bal0 = uint256(IFortSwapVault(vault).poolBalance(this.address, token0));
@@ -215,7 +217,7 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC20Push, IFRC165 {
         liquidity = _computeMintLiquidity(amount0, amount1, _r0, _r1);
         totalSupply += liquidity;
         balanceOf[to] += liquidity;
-        emit Transfer(tag32(0), to, liquidity);
+        emit Transfer(tag40(0), to, liquidity);
 
         _update(bal0, bal1, _r0, _r1);
         if (feeOn) {
@@ -386,19 +388,20 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC20Push, IFRC165 {
         _r1 = reserve1;
         uint256 bal0 = uint256(IFortSwapVault(vault).poolBalance(this.address, token0));
         uint256 bal1 = uint256(IFortSwapVault(vault).poolBalance(this.address, token1));
-        uint256 liquidity = balanceOf[this.address];
+        tag40 selfTag = tag40.forSelf(this.address);
+        uint256 liquidity = balanceOf[selfTag];
         require(liquidity > 0, "V2: zero burn");
         feeOn = _mintFee(_r0, _r1);
         uint256 _totalSupply = totalSupply;
         amount0 = FixedPointMath.mulDiv(liquidity, bal0, _totalSupply);
         amount1 = FixedPointMath.mulDiv(liquidity, bal1, _totalSupply);
         require(amount0 > 0 && amount1 > 0, "V2: INSUFFICIENT_LIQUIDITY_BURNED");
-        balanceOf[this.address] -= liquidity;
+        balanceOf[selfTag] -= liquidity;
         totalSupply -= liquidity;
-        emit Transfer(this.address, tag32(0), liquidity);
+        emit Transfer(selfTag, tag40(0), liquidity);
     }
 
-    function _burnFinish(uint128 _r0, uint128 _r1, bool feeOn, uint256 amount0, uint256 amount1, tag32 to0) internal {
+    function _burnFinish(uint128 _r0, uint128 _r1, bool feeOn, uint256 amount0, uint256 amount1, bytes40 to0) internal {
         uint256 newBal0 = uint256(IFortSwapVault(vault).poolBalance(this.address, token0));
         uint256 newBal1 = uint256(IFortSwapVault(vault).poolBalance(this.address, token1));
         _update(newBal0, newBal1, _r0, _r1);
@@ -409,9 +412,9 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC20Push, IFRC165 {
     }
 
     /// @notice Internal LP burn sending proportional token0 to `to0` and token1 to `to1`
-    ///         (distinct recipients are required for Fortitude wallets whose scoped tags differ per token).
-    function _burnTo(tag32 to0, tag32 to1) internal returns (uint256 amount0, uint256 amount1) {
-        require(to0 != tag32(0) && to1 != tag32(0), "V2: zero to");
+    ///         (distinct recipients are required for Fortitude wallets whose scoped `tag40`s differ per token).
+    function _burnTo(bytes40 to0, bytes40 to1) internal returns (uint256 amount0, uint256 amount1) {
+        require(to0 != bytes40(0) && to1 != bytes40(0), "V2: zero to");
         (uint128 _r0, uint128 _r1, bool feeOn, uint256 a0, uint256 a1) = _burnStart();
         amount0 = a0;
         amount1 = a1;
@@ -421,18 +424,19 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC20Push, IFRC165 {
     }
 
     /// @notice Standard Uniswap V2 public LP burn returning both tokens to a single contract/router `to`.
-    ///         For direct wallet redemptions with distinct per-token scoped tags, use `burnTo(to0, to1)`.
-    function burn(tag32 to) external lock returns (uint256 amount0, uint256 amount1) {
-        return _burnTo(to, to);
+    ///         For direct wallet redemptions with distinct per-token scoped `tag40`s, use `burnTo(to0, to1)`.
+    function burn(address to) external lock returns (uint256 amount0, uint256 amount1) {
+        require(to != address(0), "V2: zero to");
+        return _burnTo(tag40.forContract(to, token0), tag40.forContract(to, token1));
     }
 
     /// @notice Fortitude-native public LP burn returning token0 to `to0` and token1 to `to1`
-    ///         so wallets with distinct per-contract scoped caller tags can receive both tokens safely.
-    function burnTo(tag32 to0, tag32 to1) external lock returns (uint256 amount0, uint256 amount1) {
+    ///         so wallets with distinct per-contract scoped `tag40`s can receive both tokens safely.
+    function burnTo(bytes40 to0, bytes40 to1) external lock returns (uint256 amount0, uint256 amount1) {
         return _burnTo(to0, to1);
     }
 
-    /// @notice Public LP burn disbursing each leg via `poolDisburseToClaim` (direct tag32 for FRC-20/WFORT,
+    /// @notice Public LP burn disbursing each leg via `poolDisburseToClaim` (raw 32B tag for FRC-20/WFORT,
     ///         or direct token escrow claim for FRC-34Escrow — works seamlessly for mixed FRC-20/FRC-34 pairs).
     function burnToClaims(bytes32 toOrClaim0, bytes32 toOrClaim1) external lock returns (uint256 amount0, uint256 amount1) {
         require(toOrClaim0 != bytes32(0) && toOrClaim1 != bytes32(0), "V2: zero claim");
@@ -441,7 +445,7 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC20Push, IFRC165 {
         amount1 = a1;
         require(IFortSwapVault(vault).poolDisburseToClaim(token0, toOrClaim0, uint128(amount0)), "V2: claim0 failed");
         require(IFortSwapVault(vault).poolDisburseToClaim(token1, toOrClaim1, uint128(amount1)), "V2: claim1 failed");
-        _burnFinish(_r0, _r1, feeOn, amount0, amount1, tag32(toOrClaim0));
+        _burnFinish(_r0, _r1, feeOn, amount0, amount1, tag40.forContract(toOrClaim0, token0));
     }
 
     /// @notice FIP-114 Level 2 Shielded LP Burn: STARK-proves ownership of shielded LP shares, enforces
@@ -566,24 +570,36 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC20Push, IFRC165 {
     }
 
     /// @notice Standard Uniswap V2 swap (including flash swaps via IFortSwapV2Callee) enforcing 0.30% k-invariant.
-    function swap(uint256 amount0Out, uint256 amount1Out, tag32 to, bytes memory data) external lock {
+    function swap(uint256 amount0Out, uint256 amount1Out, bytes40 to, bytes memory data) external lock {
         require(amount0Out > 0 || amount1Out > 0, "V2: INSUFFICIENT_OUTPUT_AMOUNT");
         uint128 _r0 = reserve0;
         uint128 _r1 = reserve1;
         require(amount0Out < uint256(_r0) && amount1Out < uint256(_r1), "V2: INSUFFICIENT_LIQUIDITY");
-        require(to != token0 && to != token1 && to != tag32(0), "V2: INVALID_TO");
+        address toAddr = address(to);
+        require(toAddr != token0 && toAddr != token1 && to != bytes40(0), "V2: INVALID_TO");
 
-        if (amount0Out > 0) {
-            require(IFortSwapVault(vault).poolDisburseDirect(token0, to, uint128(amount0Out)), "V2: out0 failed");
-        }
-        if (amount1Out > 0) {
-            require(IFortSwapVault(vault).poolDisburseDirect(token1, to, uint128(amount1Out)), "V2: out1 failed");
+        if (amount0Out > 0 && amount1Out > 0) {
+            require(
+                IFortSwapVault(vault).poolDisburseDirect(token0, tag40.forContract(toAddr, token0), uint128(amount0Out)),
+                "V2: out0 failed"
+            );
+            require(
+                IFortSwapVault(vault).poolDisburseDirect(token1, tag40.forContract(toAddr, token1), uint128(amount1Out)),
+                "V2: out1 failed"
+            );
+        } else {
+            if (amount0Out > 0) {
+                require(IFortSwapVault(vault).poolDisburseDirect(token0, to, uint128(amount0Out)), "V2: out0 failed");
+            }
+            if (amount1Out > 0) {
+                require(IFortSwapVault(vault).poolDisburseDirect(token1, to, uint128(amount1Out)), "V2: out1 failed");
+            }
         }
         if (data.length > 0) {
-            IFortSwapV2Callee(to).fortswapV2Call(msg.sender, amount0Out, amount1Out, data);
+            IFortSwapV2Callee(toAddr).fortswapV2Call(bytes40(msg.sender), amount0Out, amount1Out, data);
         }
 
-        bytes32 ih = crypto.poseidon2(abi.encode(uint8(3), amount0Out, amount1Out, to));
+        bytes32 ih = crypto.poseidon2(abi.encode(uint8(3), amount0Out, amount1Out, bytes32(to)));
         (uint256 amount0In, uint256 amount1In) = _finishSwap(ih, _r0, _r1, amount0Out, amount1Out);
         emit Swap(msg.sender, amount0In, amount1In, amount0Out, amount1Out, to);
     }
@@ -614,7 +630,7 @@ contract FortSwapV2Pair is IFortSwapV2Pair, IFRC20Push, IFRC165 {
     }
 
     /// @notice Shorter exit swap: disburses output directly into a token-level FRC-34 escrow claim
-    ///         (or direct FRC-20 tag32) via `poolDisburseToClaim`, skipping intermediate Vault notes.
+    ///         (or raw 32-byte FRC-20 tag) via `poolDisburseToClaim`, skipping intermediate Vault notes.
     function swapToTokenClaim(
         uint256 out0,
         uint256 out1,

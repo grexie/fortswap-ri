@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma forlica ^0.8.0;
+pragma forlica ^0.9.0;
 
 import "../../interfaces/IFRC165.for";
 import "../../interfaces/IFortSwapV4.for";
@@ -23,8 +23,8 @@ contract ShieldedDynamicFeeHook is IHooks, IFRC165 {
     ///         when active pool liquidity is 0 and no explicit per-pool minimum is configured.
     uint256 public constant DEFAULT_MIN_ACTIVITY_SWAP_AMOUNT = 1000000000000000;
 
-    tag32 public owner;
-    tag32 public poolManager;
+    tag40 public owner;
+    address public poolManager;
     uint32 public baseFee;
     uint32 public surchargePerSwap;
     uint32 public maxFee;
@@ -39,8 +39,8 @@ contract ShieldedDynamicFeeHook is IHooks, IFRC165 {
     event DynamicFeeApplied(bytes32 indexed poolId, uint32 appliedFee, uint64 swapCount);
     event PoolMinActivitySwapAmountSet(bytes32 indexed poolId, uint256 minAmount);
 
-    constructor(tag32 _poolManager, uint32 _baseFee, uint32 _surchargePerSwap, uint32 _maxFee) {
-        require(_poolManager != tag32(0), "Hook: zero pm");
+    constructor(address _poolManager, uint32 _baseFee, uint32 _surchargePerSwap, uint32 _maxFee) {
+        require(_poolManager != address(0), "Hook: zero pm");
         require(_baseFee <= _maxFee && _maxFee <= 100000, "Hook: bad fee bounds");
         owner = msg.sender;
         poolManager = _poolManager;
@@ -55,7 +55,7 @@ contract ShieldedDynamicFeeHook is IHooks, IFRC165 {
     }
 
     modifier onlyPoolManager() {
-        require(msg.sender == poolManager, "Hook: only PoolManager");
+        require(address(msg.sender) == poolManager, "Hook: only PoolManager");
         _;
     }
 
@@ -86,41 +86,41 @@ contract ShieldedDynamicFeeHook is IHooks, IFRC165 {
         return 195;
     }
 
-    function beforeInitialize(tag32 sender, bytes32 poolId, uint256 sqrtPriceX96)
+    function beforeInitialize(bytes40 sender, bytes32 poolId, uint256 sqrtPriceX96)
         external
         onlyPoolManager
         returns (bytes4)
     {
-        require(sqrtPriceX96 > 0 && sender != tag32(0), "Hook: bad init");
+        require(sqrtPriceX96 > 0 && sender != bytes40(0), "Hook: bad init");
         require(!poolRegistered[poolId], "Hook: already registered");
         return IHooks.beforeInitialize.selector;
     }
 
-    function afterInitialize(tag32 sender, bytes32 poolId, uint256 sqrtPriceX96, int32 tick)
+    function afterInitialize(bytes40 sender, bytes32 poolId, uint256 sqrtPriceX96, int32 tick)
         external
         onlyPoolManager
         returns (bytes4)
     {
-        if (sender != tag32(0) && sqrtPriceX96 > 0 && tick >= -887272) {
+        if (sender != bytes40(0) && sqrtPriceX96 > 0 && tick >= -887272) {
             poolRegistered[poolId] = true;
             lastAppliedFee[poolId] = baseFee;
         }
         return IHooks.afterInitialize.selector;
     }
 
-    function beforeAddLiquidity(tag32, bytes32, int32, int32, int128, bytes memory) external returns (bytes4) {
+    function beforeAddLiquidity(bytes40, bytes32, int32, int32, int128, bytes memory) external returns (bytes4) {
         revert("Hook: unused");
     }
 
-    function afterAddLiquidity(tag32, bytes32, int32, int32, int128, int256, int256, bytes memory) external returns (bytes4) {
+    function afterAddLiquidity(bytes40, bytes32, int32, int32, int128, int256, int256, bytes memory) external returns (bytes4) {
         revert("Hook: unused");
     }
 
-    function beforeRemoveLiquidity(tag32, bytes32, int32, int32, int128, bytes memory) external returns (bytes4) {
+    function beforeRemoveLiquidity(bytes40, bytes32, int32, int32, int128, bytes memory) external returns (bytes4) {
         revert("Hook: unused");
     }
 
-    function afterRemoveLiquidity(tag32, bytes32, int32, int32, int128, int256, int256, bytes memory) external returns (bytes4) {
+    function afterRemoveLiquidity(bytes40, bytes32, int32, int32, int128, int256, int256, bytes memory) external returns (bytes4) {
         revert("Hook: unused");
     }
 
@@ -140,7 +140,7 @@ contract ShieldedDynamicFeeHook is IHooks, IFRC165 {
     }
 
     function beforeSwap(
-        tag32,
+        bytes40,
         bytes32 poolId,
         bool,
         int256,
@@ -154,7 +154,7 @@ contract ShieldedDynamicFeeHook is IHooks, IFRC165 {
     }
 
     function afterSwap(
-        tag32,
+        bytes40,
         bytes32 poolId,
         bool,
         int256,
@@ -189,11 +189,11 @@ contract ShieldedDynamicFeeHook is IHooks, IFRC165 {
         return IHooks.afterSwap.selector;
     }
 
-    function beforeDonate(tag32, bytes32, uint256, uint256, bytes memory) external returns (bytes4) {
+    function beforeDonate(bytes40, bytes32, uint256, uint256, bytes memory) external returns (bytes4) {
         revert("Hook: unused");
     }
 
-    function afterDonate(tag32, bytes32, uint256, uint256, bytes memory) external returns (bytes4) {
+    function afterDonate(bytes40, bytes32, uint256, uint256, bytes memory) external returns (bytes4) {
         revert("Hook: unused");
     }
 }

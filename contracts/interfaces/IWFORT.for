@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MIT
-pragma forlica ^0.8.0;
+pragma forlica ^0.9.0;
 
 import "./IFRC20.for";
 
-/// @title IWFORT — Immutable Wrapped Native Shielded FORT (FIP-115 Custody Wrapper)
+/// @title IWFORT — Immutable Wrapped Native Shielded FORT (FIP-115 Custody Wrapper, tag40-native)
 /// @notice Wraps native shielded FORT (18 decimals, 10^-18 base units) inside a single immutable,
-///         admin-free FRC-20 contract implementing `IFRC20`, `IFRC20Push`, and `IFRC2634ScopedPermit`.
+///         admin-free FRC-20 contract implementing `IFRC20` (`0x4b0d7034`), `IFRC20Push` (`0x5c766278`),
+///         and `IFRC2634ScopedPermit` (`0x3d5937a6`).
 ///
 ///         FIP-115 invariants:
 ///         - `deposit` and `depositAndCall` MUST be invoked at top-level with disclosed native FORT
@@ -23,21 +24,21 @@ import "./IFRC20.for";
 ///         - Solvency invariant: `custody.balances().reserved == 0 && custody.balances().total >= totalSupply && custody.balances().free >= totalSupply`
 ///           at every state transition (tolerant of accidental pre-deploy funding or validator tips).
 interface IWFORT is IFRC20 {
-    event Deposit(tag32 indexed depositor, tag32 indexed recipient, uint128 amount);
-    event Withdrawal(tag32 indexed owner, uint128 amount, bytes32 indexed noteCommitment);
+    event Deposit(tag40 indexed depositor, tag40 indexed recipient, uint128 amount);
+    event Withdrawal(tag40 indexed owner, uint128 amount, bytes32 indexed noteCommitment);
 
     /// @notice Top-level only. Accepts disclosed native FORT via `custody.accept()` and mints WFORT to `recipient`.
-    function deposit(tag32 recipient) external payable returns (uint128);
+    function deposit(tag40 recipient) external payable returns (uint128);
 
     /// @notice Top-level only. Wraps disclosed native FORT directly to `receiver` and invokes
-    ///         `IFRC20Receiver(receiver).onFRC20Received(msg.sender, amount, data)` in the same tx.
-    function depositAndCall(tag32 receiver, bytes memory data) external payable returns (uint128);
+    ///         `IFRC20Receiver(receiver).onFRC20Received(bytes40(msg.sender), amount, data)` in the same tx.
+    function depositAndCall(address receiver, bytes memory data) external payable returns (uint128);
 
     /// @notice Burns `amount` WFORT from `msg.sender` and emits a sealed native FORT note.
     function withdraw(uint128 amount, bytes memory sealedEnvelope) external returns (bytes32 noteCommitment);
 
     /// @notice Burns `amount` WFORT from `owner` (using allowance) and emits a sealed native FORT note.
-    function withdrawFrom(tag32 owner, uint128 amount, bytes memory sealedEnvelope) external returns (bytes32 noteCommitment);
+    function withdrawFrom(tag40 owner, uint128 amount, bytes memory sealedEnvelope) external returns (bytes32 noteCommitment);
 
     /// @notice Returns `(hostCustodyTotal, wfortTotalSupply)` satisfying `custodyBalance >= totalSupply`.
     function backing() external view returns (uint128 custodyBalance, uint128 totalSupply);
